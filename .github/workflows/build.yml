@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Numero de version (ejemplo 1.0.0)"
+        description: "Numero de version (ejemplo 1.0.1)"
         required: true
-        default: "1.0.0"
+        default: "1.0.1"
   push:
     tags: ["v*"]
 
@@ -37,13 +37,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
-      - name: Bajar ffmpeg
+      - name: Bajar ffmpeg y deno
         shell: bash
         run: |
           curl -L -o ff.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip
           7z x ff.zip -oftmp -y > /dev/null
           mkdir ffmpeg
           cp ftmp/*/bin/ffmpeg.exe ffmpeg/
+          curl -L -o deno.zip https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip
+          7z x deno.zip -odtmp -y > /dev/null
+          cp dtmp/deno.exe ffmpeg/
           ls -la ffmpeg
 
       - name: Crear la app (.exe)
@@ -51,7 +54,7 @@ jobs:
           pyinstaller --noconfirm --clean --windowed --name TitanMusical
           --icon assets/icon.ico
           --add-data "assets;assets" --add-data "ffmpeg;ffmpeg"
-          --collect-all yt_dlp
+          --collect-all yt_dlp --collect-all yt_dlp_ejs
           main.py
 
       - name: Crear el instalador
