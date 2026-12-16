@@ -1,0 +1,38 @@
+TITAN MUSICAL PRO MAX - VERSION DE PC
+J&G by Jorge
+
+COMO SACAR EL INSTALADOR (.exe) - TODO DESDE EL NAVEGADOR, SIN COMANDOS
+
+PASO 1 (navegador, github.com)
+  Entra a tu cuenta de GitHub. Arriba a la derecha: "+" > "New repository".
+  Nombre:  titan-musical-pc
+  Marca "Public" (tiene que ser publico para que la app se actualice sola).
+  Toca "Create repository".
+
+PASO 2 (en tu PC)
+  Descomprime el ZIP que te di. Tienes que ver adentro: main.py, titan, assets,
+  installer.iss, requirements.txt y la carpeta oculta .github
+
+PASO 3 (navegador, tu repo nuevo)
+  Toca "uploading an existing file". Arrastra TODO lo que hay dentro de la carpeta
+  descomprimida (incluida la carpeta .github) a la pagina.
+  Espera a que termine de subir y toca "Commit changes".
+  Si no ves la carpeta .github al arrastrar: en el Explorador de Windows
+  activa Ver > Mostrar > Elementos ocultos.
+
+PASO 4 (navegador, tu repo)
+  Pestana "Actions" > "Construir Titan Musical" > boton "Run workflow"
+  > deja 1.0.0 > "Run workflow". Si te pide activar Actions, aceptalo.
+  Tarda unos 8 a 12 minutos. Cuando salga la palomita verde, listo.
+
+PASO 5 (navegador, tu repo)
+  A la derecha toca "Releases" > "Titan Musical v1.0.0" > descarga
+  TitanMusical-Setup.exe. Doble clic para instalar. Queda con icono en el escritorio.
+
+PARA ACTUALIZAR EN EL FUTURO
+  Cambias archivos en el repo, luego repites el PASO 4 con un numero mayor (1.0.1).
+  Todas las PC que tengan la app se actualizan solas al abrirla.
+
+DONDE QUEDA LA MUSICA
+  En  Musica\Titan Musical  (cambiable en el engrane > Carpeta de musica).
+  Para la USB: boton "Copiar a USB" en Mi Musica.
