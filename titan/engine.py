@@ -84,6 +84,14 @@ def update_engine() -> str:
     return "Motor de descargas actualizado. Cierra y abre la app para usarlo."
 
 
+def deno_path():
+    for name in ("deno.exe", "deno"):
+        c = base_dir() / "ffmpeg" / name
+        if c.exists():
+            return str(c)
+    return None
+
+
 def ffmpeg_dir():
     cand = base_dir() / "ffmpeg"
     if (cand / "ffmpeg.exe").exists() or (cand / "ffmpeg").exists():
@@ -161,7 +169,7 @@ def download(url: str, out_dir: Path, quality: str, progress, is_cancelled):
             progress(99, f"Convirtiendo a mp3 {quality} kbps...")
 
     one = ("list=" not in url) or ("watch?v=" in url)
-    opts = {
+    base_opts = {
         "format": "bestaudio/best",
         "outtmpl": str(out_dir / "%(title).150B.%(ext)s"),
         "windowsfilenames": True,
@@ -178,11 +186,34 @@ def download(url: str, out_dir: Path, quality: str, progress, is_cancelled):
         "retries": 5, "fragment_retries": 5, "socket_timeout": 30,
         "concurrent_fragment_downloads": 4,
         "overwrites": False,
+        "remote_components": ["ejs:github"],
     }
     ff = ffmpeg_dir()
     if ff:
-        opts["ffmpeg_location"] = ff
-    with y.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
-    progress(100, "Listo")
-    return info
+        base_opts["ffmpeg_location"] = ff
+    dn = deno_path()
+    if dn:
+        base_opts["js_runtimes"] = {"deno": {"path": dn}}
+
+    # Si YouTube responde 403, se reintenta con otros "clientes" de YouTube
+    attempts = [None, ["tv"], ["web_safari"], ["mweb"], ["ios"]]
+    last = None
+    for i, clients in enumerate(attempts):
+        opts = dict(base_opts)
+        if clients:
+            opts["extractor_args"] = {"youtube": {"player_client": clients}}
+        try:
+            with y.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+            progress(100, "Listo")
+            return info
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa
+            last = e
+            txt = str(e)
+            if i < len(attempts) - 1 and any(k in txt for k in ("403", "Forbidden", "format is not available", "Requested format")):
+                progress(1, f"YouTube dijo 403, probando otro método ({i + 2}/{len(attempts)})...")
+                continue
+            raise
+    raise last

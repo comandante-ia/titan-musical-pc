@@ -11,7 +11,7 @@ import queue as _queue
 from PySide6.QtCore import (Qt, QSize, QUrl, QThread, QThreadPool, QRunnable, QObject, Signal, QTimer, QRect, QPoint)
 from PySide6.QtGui import (QPixmap, QIcon, QPainter, QPainterPath, QColor, QFont, QFontMetrics, QShortcut,
                            QKeySequence, QActionGroup, QGuiApplication)
-from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
+from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QMediaDevices
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QListWidget, QListWidgetItem, QStackedWidget, QToolButton, QSlider,
                                QMenu, QStyledItemDelegate, QStyle, QDialog, QComboBox, QProgressBar,
@@ -465,8 +465,11 @@ class MainWindow(QMainWindow):
         self.setStyleSheet(QSS)
 
         # reproductor
+        self.devices = QMediaDevices(self)
         self.audio = QAudioOutput()
         self.audio.setVolume(self.settings["volume"] / 100)
+        self.apply_audio_device()
+        self.devices.audioOutputsChanged.connect(self.apply_audio_device)
         self.player = QMediaPlayer()
         self.player.setAudioOutput(self.audio)
         self.player.positionChanged.connect(self.on_pos)
@@ -1088,6 +1091,20 @@ class MainWindow(QMainWindow):
             a.setChecked(self.settings["quality"] == q)
             grp.addAction(a)
             a.triggered.connect(lambda _=False, qq=q: self.set_quality(qq))
+        am = m.addMenu("🔊  Salida de audio")
+        agrp = QActionGroup(am)
+        cur = self.settings.data.get("audio_device", "")
+        a0 = am.addAction("Predeterminada de Windows")
+        a0.setCheckable(True)
+        a0.setChecked(not cur)
+        agrp.addAction(a0)
+        a0.triggered.connect(lambda _=False: self.set_audio_device(""))
+        for d in QMediaDevices.audioOutputs():
+            a = am.addAction(d.description())
+            a.setCheckable(True)
+            a.setChecked(d.description() == cur)
+            agrp.addAction(a)
+            a.triggered.connect(lambda _=False, n=d.description(): self.set_audio_device(n))
         m.addAction("📂  Carpeta de música...").triggered.connect(self.change_folder)
         m.addAction("💾  Copiar música a USB").triggered.connect(lambda: self.open_usb())
         m.addSeparator()
@@ -1098,6 +1115,21 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         m.addAction(f"ℹ  TITAN MUSICAL · v{VERSION}").triggered.connect(self.about)
         m.exec(self.btn_menu.mapToGlobal(QPoint(self.btn_menu.width() - 280, self.btn_menu.height())))
+
+    def apply_audio_device(self):
+        """Usa la salida elegida (o la predeterminada de Windows) y la sigue si cambia."""
+        want = self.settings.data.get("audio_device", "")
+        dev = None
+        if want:
+            for d in QMediaDevices.audioOutputs():
+                if d.description() == want:
+                    dev = d
+                    break
+        self.audio.setDevice(dev or QMediaDevices.defaultAudioOutput())
+
+    def set_audio_device(self, name):
+        self.settings["audio_device"] = name
+        self.apply_audio_device()
 
     def set_quality(self, q):
         self.settings["quality"] = q
