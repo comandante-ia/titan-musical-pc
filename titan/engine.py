@@ -2,10 +2,13 @@
 import importlib
 import importlib.machinery
 import os
+import re
 import sys
+import time
 import urllib.request
 from pathlib import Path
 
+from . import sesion
 from .config import APPDATA, base_dir, log_error
 
 ENGINE_DIR = APPDATA / "engine"
@@ -110,19 +113,46 @@ def _thumb_for(e):
     th = [t for t in (e.get("thumbnails") or []) if t.get("url")]
     if th:
         return min(th, key=lambda t: abs((t.get("width") or 320) - 320))["url"]
+    if e.get("thumbnail"):
+        return e["thumbnail"]
     vid = e.get("id")
-    return f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg" if vid else None
+    yt = "youtube" in str(e.get("ie_key") or e.get("extractor_key") or "youtube").lower()
+    return f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg" if vid and yt else None
+
+
+_LINK = re.compile(r"^(?:[a-z0-9-]+\.)+[a-z]{2,}/\S+$", re.I)
+
+
+def as_link(text: str):
+    """Regresa el link listo para usar (acepta 'youtu.be/xxx' sin https) o None."""
+    t = text.strip()
+    if t.lower().startswith(("http://", "https://")):
+        return t
+    if _LINK.match(t):
+        return "https://" + t
+    return None
+
+
+def _runtime_opts():
+    """ffmpeg y deno incluidos en la app."""
+    o = {"remote_components": ["ejs:github"]}
+    ff = ffmpeg_dir()
+    if ff:
+        o["ffmpeg_location"] = ff
+    dn = deno_path()
+    if dn:
+        o["js_runtimes"] = {"deno": {"path": dn}}
+    return o
 
 
 def search(query: str, n: int = 15):
     """Busca por texto o resuelve un link. Regresa lista de dicts."""
     y = ytdlp()
     opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
-            "skip_download": True, "logger": _Quiet(), "socket_timeout": 20}
-    is_link = query.strip().lower().startswith(("http://", "https://"))
-    target = query.strip() if is_link else f"ytsearch{n}:{query.strip()}"
-    with y.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(target, download=False)
+            "skip_download": True, "logger": _Quiet(), "socket_timeout": 20,
+            "ignore_no_formats_error": True, **_runtime_opts()}
+    target = as_link(query) or f"ytsearch{n}:{query.strip()}"
+    info = _con_reintento(lambda: _extrae(y, opts, target, False), lambda *_: None)
     entries = info.get("entries") if info else None
     if entries is None:
         entries = [info]
@@ -152,7 +182,6 @@ class Cancelled(Exception):
 
 def download(url: str, out_dir: Path, quality: str, progress, is_cancelled):
     """Baja el audio en mp3 con caratula y datos. progress(pct, texto)."""
-    y = ytdlp()
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -186,25 +215,68 @@ def download(url: str, out_dir: Path, quality: str, progress, is_cancelled):
         "retries": 5, "fragment_retries": 5, "socket_timeout": 30,
         "concurrent_fragment_downloads": 4,
         "overwrites": False,
-        "remote_components": ["ejs:github"],
+        **_runtime_opts(),
     }
-    ff = ffmpeg_dir()
-    if ff:
-        base_opts["ffmpeg_location"] = ff
-    dn = deno_path()
-    if dn:
-        base_opts["js_runtimes"] = {"deno": {"path": dn}}
+    return _run(url, base_opts, progress)
 
+
+def _is_youtube(url):
+    return bool(re.search(r"(?:youtube(?:-nocookie)?\.com|youtu\.be)/", url, re.I))
+
+
+_RED = ("getaddrinfo", "could not resolve", "failed to resolve", "name resolution", "dns server")
+
+
+_PIDE_SESION = ("login required", "log in", "logged-in", "logged in", "sign in", "cookies", "registered users",
+                "private video", "video is private", "members-only", "join this channel", "http error 401")
+
+
+def wants_login(err) -> bool:
+    """True si el video podria bajar entrando con la cuenta del usuario."""
+    low = str(err).lower()
+    return "drm protect" not in low and any(k in low for k in _PIDE_SESION)
+
+
+def _extrae(y, opts, url, download=True):
+    """Primero sin cuenta; solo si la pagina la pide, con la sesion que guardo el usuario."""
+    try:
+        with y.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=download)
+    except Exception as e:  # noqa
+        cookies = sesion.cookies_for(url) if wants_login(e) else []
+        if not cookies:
+            raise
+    with y.YoutubeDL(opts) as ydl:
+        for c in cookies:
+            ydl.cookiejar.set_cookie(c)
+        return ydl.extract_info(url, download=download)
+
+
+def _con_reintento(fn, progress, veces=3, pausa=3):
+    """Si el internet parpadea al buscar la página, espera tantito y vuelve a intentar."""
+    for i in range(veces):
+        try:
+            return fn()
+        except Cancelled:
+            raise
+        except Exception as e:  # noqa
+            if i == veces - 1 or not any(k in str(e).lower() for k in _RED):
+                raise
+            progress(1, "Parpadeó el internet, reintentando...")
+            time.sleep(pausa)
+
+
+def _run(url, base_opts, progress):
+    y = ytdlp()
     # Si YouTube responde 403, se reintenta con otros "clientes" de YouTube
-    attempts = [None, ["tv"], ["web_safari"], ["mweb"], ["ios"]]
+    attempts = [None, ["tv"], ["web_safari"], ["mweb"], ["ios"]] if _is_youtube(url) else [None]
     last = None
     for i, clients in enumerate(attempts):
         opts = dict(base_opts)
         if clients:
             opts["extractor_args"] = {"youtube": {"player_client": clients}}
         try:
-            with y.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(url, download=True)
+            info = _con_reintento(lambda o=opts: _extrae(y, o, url), progress)
             progress(100, "Listo")
             return info
         except Cancelled:
@@ -217,3 +289,155 @@ def download(url: str, out_dir: Path, quality: str, progress, is_cancelled):
                 continue
             raise
     raise last
+
+
+# ---------------------------------------------------------------- video
+
+VIDEO_QUALITIES = [("max", "Máxima (hasta 4K u 8K)"), ("1080", "1080p"), ("720", "720p"),
+                   ("480", "480p"), ("360", "360p")]
+
+
+def video_quality_name(q):
+    return "máxima" if q == "max" else f"{q}p"
+
+
+# H265 al ultimo: Windows no lo abre sin comprar una extension (TikTok lo usa mucho)
+_NO265 = "[vcodec!~=?'^(h265|hev1|hvc1|hevc|bytevc)']"
+_VIDEO_FORMAT = f"bv*{_NO265}+ba/b{_NO265}/bv*+ba/b/bv*"
+
+
+def _video_sort(quality):
+    # Primero la resolucion pedida (o la mas cercana) y luego H264 + AAC,
+    # que es lo que abre cualquier PC, celular, tele o USB.
+    res = "res" if quality == "max" else f"res:{quality}"
+    return [res, "vcodec:h264", "acodec:m4a"]
+
+
+def _final_files(info):
+    out = []
+    for e in (info or {}).get("entries") or [info or {}]:
+        for d in (e or {}).get("requested_downloads") or []:
+            if d.get("filepath"):
+                out.append(d["filepath"])
+    return out
+
+
+def download_video(url: str, out_dir: Path, quality: str, progress, is_cancelled):
+    """Baja el video con su audio, en mp4 siempre que se pueda. Regresa la ruta del archivo."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    partes = set()
+    tope = [0]
+    avisa = progress
+
+    def progress(pct, txt):
+        # algunas páginas van corrigiendo el tamaño: que la barra no se regrese
+        tope[0] = max(tope[0], pct)
+        avisa(tope[0], txt)
+
+    def hook(d):
+        for k in ("tmpfilename", "filename"):
+            if d.get(k):
+                partes.add(d[k])
+        if is_cancelled():
+            raise Cancelled()
+        inf = d.get("info_dict") or {}
+        solo_audio = inf.get("vcodec") == "none"
+        que = "audio" if solo_audio else "video"
+        if d["status"] == "downloading":
+            tot = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+            got = d.get("downloaded_bytes") or 0
+            frac = got / tot if tot else None
+            if frac is None and d.get("fragment_count"):
+                frac = (d.get("fragment_index") or 0) / d["fragment_count"]
+            sp = d.get("speed")
+            vel = f" · {sp/1024/1024:.1f} MB/s" if sp else ""
+            if frac is None:
+                progress(5, f"Bajando {que}: {got/1024/1024:.1f} MB{vel}")
+                return
+            frac = min(frac, 1)
+            peso = f" de {tot/1024/1024:.0f} MB" if tot else ""
+            progress(int(90 + 8 * frac) if solo_audio else int(90 * frac),
+                     f"Bajando {que} {int(frac*100)}%{peso}{vel}")
+        elif d["status"] == "finished":
+            progress(98 if solo_audio else 90, "Preparando el archivo...")
+
+    def pp_hook(d):
+        if d.get("status") == "started" and d.get("postprocessor") == "Merger":
+            progress(99, "Uniendo video y audio...")
+
+    yt = _is_youtube(url)
+    # Fuera de YouTube muchos videos se llaman igual: el id evita que se confundan
+    directo = re.search(r"\.(?:mp4|webm|mkv|mov|m4v)(?:\?|$)", url, re.I)
+    ident = "" if yt or directo else " [%(id).40s]"
+    opts = {
+        "format": _VIDEO_FORMAT,
+        "format_sort": _video_sort(quality),
+        "merge_output_format": "mp4/mkv",
+        "outtmpl": str(out_dir / f"%(title).120B{ident}%(height& {{}}p|)s.%(ext)s"),
+        "windowsfilenames": True,
+        "noplaylist": ("list=" not in url) or ("watch?v=" in url),
+        "postprocessors": [
+            {"key": "FFmpegVideoRemuxer", "preferedformat": "mov>mp4/flv>mp4/ts>mp4/m4v>mp4"},
+            {"key": "FFmpegMetadata", "add_metadata": True},
+        ],
+        "quiet": True, "no_warnings": True, "noprogress": True, "logger": _Quiet(),
+        "progress_hooks": [hook], "postprocessor_hooks": [pp_hook],
+        "retries": 5, "fragment_retries": 5, "socket_timeout": 30,
+        "concurrent_fragment_downloads": 4,
+        "overwrites": False,
+        **_runtime_opts(),
+    }
+    try:
+        info = _run(url, opts, avisa)
+    except Cancelled:
+        _borra_partes(partes)
+        raise
+    files = _final_files(info)
+    if not files or not Path(files[0]).exists():
+        raise RuntimeError("La página no entregó ningún archivo de video")
+    return files[0]
+
+
+def _borra_partes(partes):
+    """Un video cancelado puede dejar cientos de MB a medias."""
+    for p in partes:
+        p = Path(p)
+        for x in [p, p.with_name(p.name + ".part"), p.with_name(p.name + ".ytdl"),
+                  *p.parent.glob(_glob_escape(p.name) + "-Frag*")]:
+            try:
+                x.unlink()
+            except Exception:
+                pass
+
+
+def _glob_escape(s):
+    import glob
+    return glob.escape(s)
+
+
+_ERRORES = [
+    (("drm protect",), "Este video trae candado anticopia (DRM), como Netflix o Disney. No se puede bajar."),
+    (("private video", "this video is private"), "Es un video privado: solo baja si tu cuenta tiene permiso de verlo."),
+    (("sign in to confirm your age", "age-restricted", "age restricted"), "La página pide iniciar sesión para confirmar la edad."),
+    (("ip address is blocked",), "Esa página no deja bajar este video desde tu conexión."),
+    (("not a bot",), "YouTube desconfió de tu conexión. Espera un rato e intenta otra vez."),
+    (("login required", "log in", "logged-in", "logged in", "sign in", "cookies", "registered users", "http error 401"), "Esa página pide cuenta para verlo, o ya lo borraron."),
+    (("members-only", "join this channel"), "Es solo para miembros del canal."),
+    (("available in your country", "geo restrict", "geo-restrict", "from your location"), "No está disponible en México."),
+    (("unsupported url",), "No encontré un video en ese link."),
+    (("no space left", "errno 28"), "Se llenó el disco. Libera espacio e intenta otra vez."),
+    (("getaddrinfo", "resolve", "timed out", "timeout", "unable to connect", "connection"), "Falló el internet. Intenta otra vez."),
+    (("403", "forbidden"), "La página bloqueó la descarga. Prueba ⚙ → Actualizar motor de descargas."),
+    (("unavailable", "404", "removed"), "El video ya no está disponible."),
+]
+
+
+def explain(err) -> str:
+    """Error del motor en español claro."""
+    txt = str(err).replace("ERROR: ", "")
+    low = txt.lower()
+    for claves, msg in _ERRORES:
+        if any(c in low for c in claves):
+            return msg
+    return txt[:180]

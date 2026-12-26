@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Numero de version (ejemplo 1.0.1)"
+        description: "Numero de version (ejemplo 1.0.0)"
         required: true
-        default: "1.0.1"
+        default: "1.1.0"
   push:
     tags: ["v*"]
 
@@ -37,7 +37,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
-      - name: Bajar ffmpeg y deno
+      - name: Bajar ffmpeg
         shell: bash
         run: |
           curl -L -o ff.zip https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip
@@ -54,7 +54,7 @@ jobs:
           pyinstaller --noconfirm --clean --windowed --name TitanMusical
           --icon assets/icon.ico
           --add-data "assets;assets" --add-data "ffmpeg;ffmpeg"
-          --collect-all yt_dlp --collect-all yt_dlp_ejs
+          --collect-all yt_dlp --collect-all yt_dlp_ejs --collect-all curl_cffi
           main.py
 
       - name: Crear el instalador

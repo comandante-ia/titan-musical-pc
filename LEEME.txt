@@ -33,6 +33,11 @@ PARA ACTUALIZAR EN EL FUTURO
   Cambias archivos en el repo, luego repites el PASO 4 con un numero mayor (1.0.1).
   Todas las PC que tengan la app se actualizan solas al abrirla.
 
+NUEVO EN LA 1.1.0: VIDEOS
+  Busca por nombre o pega el link y toca "Video". Quedan en  Videos\Titan Musical.
+  La calidad se cambia en el engrane > Calidad de video.
+  Si una pagina pide cuenta: engrane > Mis cuentas, y entras con la tuya.
+
 DONDE QUEDA LA MUSICA
   En  Musica\Titan Musical  (cambiable en el engrane > Carpeta de musica).
   Para la USB: boton "Copiar a USB" en Mi Musica.

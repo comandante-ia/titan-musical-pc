@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 
 from .config import GITHUB_REPO, VERSION
@@ -51,5 +52,13 @@ def download(url: str, progress):
 def run_installer(path: str):
     """Instala encima en silencio y vuelve a abrir la app."""
     flags = 0x00000008 if sys.platform.startswith("win") else 0  # DETACHED_PROCESS
-    subprocess.Popen([path, "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"],
-                     creationflags=flags, close_fds=True)
+    # El antivirus suele tener ocupado el instalador recien bajado (WinError 32)
+    for i in range(30):
+        try:
+            subprocess.Popen([path, "/SILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"],
+                             creationflags=flags, close_fds=True)
+            return
+        except PermissionError:
+            if i == 29:
+                raise
+            time.sleep(1)

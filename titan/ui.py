@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                                QFileDialog, QMessageBox, QInputDialog, QPlainTextEdit, QAbstractItemView,
                                QCheckBox, QButtonGroup, QSizePolicy)
 
-from . import engine, library, updater, usb
+from . import engine, library, sesion, updater, usb
 from .config import (APP_NAME, VERSION, GITHUB_REPO, ERROR_FILE, Settings, base_dir, log_error)
 from .style import QSS, GOLD
 
@@ -205,7 +205,7 @@ class ClickSlider(QSlider):
 class DownloadWorker(QThread):
     progress = Signal(int, int, str)
     done = Signal(int, str)
-    failed = Signal(int, str)
+    failed = Signal(int, str, bool)   # el bool: se arregla entrando con tu cuenta
 
     def __init__(self, settings):
         super().__init__()
@@ -214,8 +214,9 @@ class DownloadWorker(QThread):
         self.cancelled = set()
         self._stop = False
 
-    def add(self, did, url):
-        self.q.put((did, url))
+    def add(self, did, url, kind="audio"):
+        # la calidad se fija al ponerla en cola
+        self.q.put((did, url, kind, self.settings["video_quality" if kind == "video" else "quality"]))
 
     def cancel(self, did):
         self.cancelled.add(did)
@@ -223,23 +224,26 @@ class DownloadWorker(QThread):
     def run(self):
         while not self._stop:
             try:
-                did, url = self.q.get(timeout=0.5)
+                did, url, kind, quality = self.q.get(timeout=0.5)
             except _queue.Empty:
                 continue
             if did in self.cancelled:
-                self.failed.emit(did, "Cancelada")
+                self.failed.emit(did, "Cancelada", False)
                 continue
             try:
-                info = engine.download(url, Path(self.settings["music_dir"]), self.settings["quality"],
-                                       lambda pct, txt, d=did: self.progress.emit(d, pct, txt),
-                                       lambda d=did: d in self.cancelled)
-                self.done.emit(did, (info or {}).get("title", ""))
+                prog = lambda pct, txt, d=did: self.progress.emit(d, pct, txt)  # noqa: E731
+                canc = lambda d=did: self._stop or d in self.cancelled  # noqa: E731
+                if kind == "video":
+                    path = engine.download_video(url, Path(self.settings["video_dir"]), quality, prog, canc)
+                    self.done.emit(did, path)
+                else:
+                    engine.download(url, Path(self.settings["music_dir"]), quality, prog, canc)
+                    self.done.emit(did, "")
             except engine.Cancelled:
-                self.failed.emit(did, "Cancelada")
+                self.failed.emit(did, "Cancelada", False)
             except Exception as e:  # noqa
                 log_error(f"Descarga fallo {url}\n{traceback.format_exc()}")
-                msg = str(e).replace("ERROR: ", "")
-                self.failed.emit(did, msg[:180])
+                self.failed.emit(did, engine.explain(e), engine.wants_login(e))
 
     def stop(self):
         self._stop = True
@@ -621,7 +625,7 @@ class MainWindow(QMainWindow):
         l.setContentsMargins(22, 12, 22, 6)
         row = QHBoxLayout()
         self.q = QLineEdit()
-        self.q.setPlaceholderText("Busca canción, artista o pega un link")
+        self.q.setPlaceholderText("Busca canción, artista o video, o pega un link de cualquier página")
         self.q.returnPressed.connect(self.do_search)
         bs = QPushButton("Buscar")
         bs.setObjectName("gold")
@@ -639,7 +643,11 @@ class MainWindow(QMainWindow):
         return w
 
     def set_status_ready(self):
-        self.status.setText(f"Listo · calidad {self.settings['quality']} kbps")
+        self.status.setText(f"Listo · {self.quality_text()}")
+
+    def quality_text(self):
+        return (f"música {self.settings['quality']} kbps · "
+                f"video {engine.video_quality_name(self.settings['video_quality'])}")
 
     def do_search(self):
         text = self.q.text().strip()
@@ -650,6 +658,17 @@ class MainWindow(QMainWindow):
         run_bg(lambda: engine.search(text), self.on_results, self.on_search_fail)
 
     def on_search_fail(self, msg):
+        link = engine.as_link(self.q.text())
+        if link and engine.wants_login(msg):
+            self.status.setText("Esa página pide cuenta para ver el video.")
+            r = QMessageBox.question(self, "Pide cuenta", "Esa página pide iniciar sesión para ver el video.\n"
+                                     "¿Entrar con tu cuenta?")
+            if r == QMessageBox.StandardButton.Yes and self.open_login(sesion.login_url(link)):
+                self.do_search()
+            return
+        if link:
+            self.status.setText(f"No pude abrir ese link. {engine.explain(msg)}")
+            return
         self.status.setText("No pude buscar. Revisa tu internet o usa ⚙ → Actualizar motor de descargas.")
 
     def on_results(self, results):
@@ -658,7 +677,7 @@ class MainWindow(QMainWindow):
         if not results:
             self.status.setText("No encontré nada. Prueba con otras palabras.")
             return
-        self.status.setText(f"{len(results)} resultados · calidad {self.settings['quality']} kbps")
+        self.status.setText(f"{len(results)} resultados · {self.quality_text()}")
         for r in results:
             it = QListWidgetItem()
             it.setSizeHint(QSize(100, 74))
@@ -681,10 +700,11 @@ class MainWindow(QMainWindow):
             col.addWidget(tt)
             col.addWidget(sb)
             hl.addLayout(col, 1)
-            bd = QPushButton("⬇ Descargar")
-            bd.setObjectName("outline")
-            bd.clicked.connect(lambda _=False, rr=r, b=bd: self.start_download(rr, b))
-            hl.addWidget(bd)
+            for txt, kind in (("🎵 Música", "audio"), ("🎬 Video", "video")):
+                bd = QPushButton(txt)
+                bd.setObjectName("outline")
+                bd.clicked.connect(lambda _=False, rr=r, b=bd, k=kind: self.start_download(rr, b, k))
+                hl.addWidget(bd)
             self.res_list.setItemWidget(it, w)
             if r.get("thumb"):
                 run_bg(lambda u=r["thumb"]: urllib.request.urlopen(
@@ -706,17 +726,20 @@ class MainWindow(QMainWindow):
         self.dl_folder_lbl = QLabel()
         self.dl_folder_lbl.setObjectName("info")
         row.addWidget(self.dl_folder_lbl, 1)
-        bo = QPushButton("📂 Abrir carpeta")
+        bv = QPushButton("🎬 Abrir videos")
+        bv.clicked.connect(self.open_videos)
+        bo = QPushButton("📂 Abrir música")
         bo.clicked.connect(lambda: self.open_path(self.settings["music_dir"]))
         bc = QPushButton("Cambiar carpeta")
         bc.clicked.connect(self.change_folder)
         row.addWidget(bo)
+        row.addWidget(bv)
         row.addWidget(bc)
         l.addLayout(row)
         self.dl_list = QListWidget()
         self.dl_list.setSpacing(4)
         l.addWidget(self.dl_list, 1)
-        self.dl_empty = QLabel("Aquí verás tus descargas.\nVe a «Buscar», busca una canción y toca Descargar.")
+        self.dl_empty = QLabel("Aquí verás tus descargas.\nVe a «Buscar», busca algo y toca Música o Video.")
         self.dl_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.dl_empty.setStyleSheet("color:#6a6a6a;font-size:15px;")
         l.addWidget(self.dl_empty)
@@ -724,9 +747,19 @@ class MainWindow(QMainWindow):
         return w
 
     def refresh_folder_label(self):
-        self.dl_folder_lbl.setText(f"Se guardan en: {self.settings['music_dir']}")
+        self.dl_folder_lbl.setText(f"Música: {self.settings['music_dir']}\nVideos: {self.settings['video_dir']}")
 
-    def start_download(self, r, btn=None):
+    def open_videos(self):
+        Path(self.settings["video_dir"]).mkdir(parents=True, exist_ok=True)
+        self.open_path(self.settings["video_dir"])
+
+    def change_video_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Carpeta de videos", self.settings["video_dir"])
+        if d:
+            self.settings["video_dir"] = d
+            self.refresh_folder_label()
+
+    def start_download(self, r, btn=None, kind="audio"):
         did = self.dl_next
         self.dl_next += 1
         if btn:
@@ -740,7 +773,7 @@ class MainWindow(QMainWindow):
         hl.setContentsMargins(8, 6, 8, 6)
         col = QVBoxLayout()
         col.setSpacing(3)
-        t = QLabel(r["title"])
+        t = QLabel(("🎬  " if kind == "video" else "🎵  ") + r["title"])
         t.setStyleSheet("font-weight:800;")
         bar = QProgressBar()
         bar.setRange(0, 100)
@@ -750,16 +783,25 @@ class MainWindow(QMainWindow):
         col.addWidget(bar)
         col.addWidget(st)
         hl.addLayout(col, 1)
+        bver = QPushButton("▶ Ver")
+        bver.setObjectName("gold")
+        bver.setVisible(False)
+        hl.addWidget(bver)
+        bses = QPushButton("🔑 Usar mi cuenta")
+        bses.setObjectName("outline")
+        bses.setVisible(False)
+        bses.clicked.connect(lambda _=False: self.login_and_retry(r, kind, bses))
+        hl.addWidget(bses)
         bx = QPushButton("✕")
         bx.setObjectName("icon")
         bx.clicked.connect(lambda: self.worker.cancel(did))
         hl.addWidget(bx)
         self.dl_list.setItemWidget(it, w)
-        self.dl_rows[did] = (bar, st, bx)
+        self.dl_rows[did] = (bar, st, bx, bver, bses)
         self.dl_empty.setVisible(False)
         self.dl_active += 1
         self.nav_btns[1].setText(f"⬇  Descargas ({self.dl_active})")
-        self.worker.add(did, r["url"])
+        self.worker.add(did, r["url"], kind)
 
     def _dl_finish_counter(self):
         self.dl_active = max(0, self.dl_active - 1)
@@ -771,21 +813,53 @@ class MainWindow(QMainWindow):
             row[0].setValue(pct)
             row[1].setText(txt)
 
-    def on_dl_done(self, did, title):
+    def on_dl_done(self, did, path):
         row = self.dl_rows.get(did)
         if row:
             row[0].setValue(100)
-            row[1].setText("✅ Lista en Mi Música")
+            if path:
+                row[1].setText(f"✅ Video listo · {os.path.basename(path)}")
+                row[3].clicked.connect(lambda _=False, p=path: self.open_path(p))
+                row[3].setVisible(True)
+            else:
+                row[1].setText("✅ Lista en Mi Música")
             row[1].setStyleSheet(f"color:{GOLD};font-weight:700;")
             row[2].setVisible(False)
         self._dl_finish_counter()
-        self.reload_library()
+        if not path:
+            self.reload_library()
 
-    def on_dl_failed(self, did, msg):
+    def open_login(self, url):
+        """Abre la pagina real para entrar. True si se guardo la sesion."""
+        from .login import LoginDialog
+        return LoginDialog(self, url).exec() == QDialog.DialogCode.Accepted
+
+    def login_and_retry(self, r, kind, btn):
+        if self.open_login(sesion.login_url(r["url"])):
+            btn.setVisible(False)
+            self.start_download(r, None, kind)
+
+    def login_other(self):
+        t, ok = QInputDialog.getText(self, "Otra página", "Escribe la página (ejemplo: dailymotion.com):")
+        t = t.strip()
+        if ok and t:
+            self.open_login(t if t.lower().startswith(("http://", "https://")) else "https://" + t)
+
+    def logout_all(self):
+        d = sesion.domains()
+        if not d:
+            QMessageBox.information(self, "Mis cuentas", "No hay ninguna sesión guardada.")
+            return
+        r = QMessageBox.question(self, "Mis cuentas", "¿Borrar de Titan las sesiones de " + ", ".join(d) + "?")
+        if r == QMessageBox.StandardButton.Yes:
+            sesion.clear()
+
+    def on_dl_failed(self, did, msg, login=False):
         row = self.dl_rows.get(did)
         if row:
             row[1].setText(f"❌ {msg}")
             row[1].setStyleSheet("color:#ff6a6a;font-weight:700;")
+            row[4].setVisible(login)
             row[2].setVisible(False)
         self._dl_finish_counter()
 
@@ -1091,6 +1165,22 @@ class MainWindow(QMainWindow):
             a.setChecked(self.settings["quality"] == q)
             grp.addAction(a)
             a.triggered.connect(lambda _=False, qq=q: self.set_quality(qq))
+        vm = m.addMenu(f"🎬  Calidad de video: {engine.video_quality_name(self.settings['video_quality'])}")
+        vgrp = QActionGroup(vm)
+        for q, name in engine.VIDEO_QUALITIES:
+            a = vm.addAction(name)
+            a.setCheckable(True)
+            a.setChecked(self.settings["video_quality"] == q)
+            vgrp.addAction(a)
+            a.triggered.connect(lambda _=False, qq=q: self.set_video_quality(qq))
+        cm = m.addMenu("🔑  Mis cuentas (videos que piden sesión)")
+        con = sesion.domains()
+        for name, u in sesion.LOGINS:
+            hay = sesion.base_domain(QUrl(u).host()) in con
+            cm.addAction(f"{'✔  ' if hay else ''}{name}").triggered.connect(lambda _=False, uu=u: self.open_login(uu))
+        cm.addAction("Otra página...").triggered.connect(self.login_other)
+        cm.addSeparator()
+        cm.addAction("Borrar mis sesiones").triggered.connect(self.logout_all)
         am = m.addMenu("🔊  Salida de audio")
         agrp = QActionGroup(am)
         cur = self.settings.data.get("audio_device", "")
@@ -1106,6 +1196,7 @@ class MainWindow(QMainWindow):
             agrp.addAction(a)
             a.triggered.connect(lambda _=False, n=d.description(): self.set_audio_device(n))
         m.addAction("📂  Carpeta de música...").triggered.connect(self.change_folder)
+        m.addAction("🎬  Carpeta de videos...").triggered.connect(self.change_video_folder)
         m.addAction("💾  Copiar música a USB").triggered.connect(lambda: self.open_usb())
         m.addSeparator()
         m.addAction("⬆  Buscar actualización de la app").triggered.connect(lambda: self.check_update(True))
@@ -1133,6 +1224,10 @@ class MainWindow(QMainWindow):
 
     def set_quality(self, q):
         self.settings["quality"] = q
+        self.set_status_ready()
+
+    def set_video_quality(self, q):
+        self.settings["video_quality"] = q
         self.set_status_ready()
 
     def change_folder(self):
@@ -1175,7 +1270,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self, "TITAN MUSICAL",
             f"TITAN MUSICAL PRO MAX · v{VERSION}\nJ&G · by Jorge\n\nMotor de descargas (yt-dlp): {engine.engine_version()}\n"
-            f"Música en: {self.settings['music_dir']}")
+            f"Música en: {self.settings['music_dir']}\nVideos en: {self.settings['video_dir']}")
 
     # ------------------------------------------------ auto-actualizacion
     def check_update(self, manual):

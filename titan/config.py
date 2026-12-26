@@ -3,7 +3,7 @@ import os
 import sys
 from pathlib import Path
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 # Repo de GitHub donde se publican las versiones (el instalador se sube aqui)
 GITHUB_REPO = "comandante-ia/titan-musical-pc"
 APP_NAME = "TITAN MUSICAL"
@@ -28,6 +28,8 @@ class Settings:
     defaults = {
         "music_dir": str(Path.home() / "Music" / "Titan Musical"),
         "quality": "320",
+        "video_dir": str(Path.home() / "Videos" / "Titan Musical"),
+        "video_quality": "1080",
         "volume": 80,
         "sort": "recent",
     }
