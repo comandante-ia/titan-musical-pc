@@ -57,6 +57,14 @@ jobs:
           --collect-all yt_dlp --collect-all yt_dlp_ejs --collect-all curl_cffi
           main.py
 
+      - name: Comprobar que la app arranca
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/TitanMusical/TitanMusical.exe -ArgumentList '--probar-video','http://127.0.0.1:9/x.mp4','prueba' -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill(); throw "La app no respondio" }
+          Get-Content prueba/resultado.txt
+          if (-not (Select-String -Path prueba/resultado.txt -Pattern 'motor 20' -Quiet)) { throw "El motor no cargo" }
+
       - name: Crear el instalador
         shell: pwsh
         run: |

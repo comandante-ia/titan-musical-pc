@@ -20,6 +20,9 @@ LOGINS = [("Facebook", "https://www.facebook.com/login"),
           ("X (Twitter)", "https://x.com/i/flow/login"),
           ("Vimeo", "https://vimeo.com/log_in")]
 
+# Cookie que solo existe cuando ya entraste (las demas las ponen a cualquier visitante)
+_CLAVE = {"facebook.com": "c_user", "instagram.com": "sessionid", "tiktok.com": "sessionid", "x.com": "auth_token"}
+
 _ALIAS = {"fb.watch": "facebook.com", "fb.com": "facebook.com", "twitter.com": "x.com",
           "youtu.be": "youtube.com", "instagr.am": "instagram.com"}
 
@@ -32,6 +35,11 @@ def base_domain(host: str) -> str:
     n = 3 if len(p) > 2 and len(p[-1]) == 2 and p[-2] in ("com", "co", "org", "net", "gob", "edu") else 2
     b = ".".join(p[-n:])
     return _ALIAS.get(b, b)
+
+
+def is_logged(dominio: str, cookies: list) -> bool:
+    clave = _CLAVE.get(dominio)
+    return any(c["name"] == clave for c in cookies) if clave else bool(cookies)
 
 
 def login_url(url: str) -> str:

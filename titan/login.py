@@ -72,7 +72,7 @@ class LoginDialog(QDialog):
 
     def guardar(self):
         propias = [c for c in self.cookies.values() if sesion.base_domain(c["domain"]) == self.dominio]
-        if propias:
+        if sesion.is_logged(self.dominio, propias):
             sesion.save(propias, self.dominio)
             self.accept()
         else:
