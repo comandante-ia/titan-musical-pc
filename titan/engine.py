@@ -1,6 +1,7 @@
 """Motor de descargas: yt-dlp + ffmpeg. El motor se puede actualizar solo."""
 import importlib
 import importlib.machinery
+import json
 import os
 import re
 import sys
@@ -14,6 +15,7 @@ from .config import APPDATA, base_dir, log_error
 
 ENGINE_DIR = APPDATA / "engine"
 ENGINE_FILE = ENGINE_DIR / "yt-dlp"
+ENGINE_NEW = ENGINE_DIR / "yt-dlp.new"     # recien bajado: se estrena al abrir la app
 ENGINE_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
 
 # Con --windowed no hay consola: evita que yt-dlp truene al escribir
@@ -28,9 +30,9 @@ class _EngineFinder:
 
     @classmethod
     def find_spec(cls, name, path=None, target=None):
-        if name == "yt_dlp":
+        if name in ("yt_dlp", "yt_dlp_ejs"):   # el motor nuevo trae su propio descifrador
             return importlib.machinery.PathFinder.find_spec(name, [str(ENGINE_FILE)])
-        if name.startswith("yt_dlp.") and path:
+        if name.startswith(("yt_dlp.", "yt_dlp_ejs.")) and path:
             return importlib.machinery.PathFinder.find_spec(name, path)
         return None
 
@@ -42,6 +44,12 @@ def ytdlp():
     global _yt
     if _yt is not None:
         return _yt
+    if ENGINE_NEW.exists():
+        # se cambia aqui y no al bajarlo: el motor va leyendo su archivo mientras trabaja
+        try:
+            os.replace(ENGINE_NEW, ENGINE_FILE)
+        except OSError as e:
+            log_error(f"No pude estrenar el motor: {e}")
     if ENGINE_FILE.exists():
         sys.meta_path.insert(0, _EngineFinder)
         try:
@@ -52,7 +60,7 @@ def ytdlp():
             log_error(f"Motor actualizado no cargo, uso el incluido: {e}")
             if _EngineFinder in sys.meta_path:
                 sys.meta_path.remove(_EngineFinder)
-            for m in [m for m in sys.modules if m == "yt_dlp" or m.startswith("yt_dlp.")]:
+            for m in [m for m in sys.modules if m.split(".")[0] in ("yt_dlp", "yt_dlp_ejs")]:
                 del sys.modules[m]
             try:
                 ENGINE_FILE.unlink()
@@ -70,6 +78,62 @@ def engine_version() -> str:
         return "?"
 
 
+def _zip_ok(path) -> bool:
+    import zipfile
+    try:
+        with zipfile.ZipFile(path) as z:
+            return "yt_dlp/version.py" in z.namelist() and z.testzip() is None
+    except Exception:  # noqa
+        return False
+
+
+_updating = threading.Lock()
+
+
+def auto_update(failed=False, wait=6 * 3600):
+    """Cada 3 dias baja callado el motor mas nuevo, para que siga jalando cuando YouTube cambia algo.
+    failed = algo acaba de fallar: se revisa ya (a lo mas cada 6 horas). True si bajo uno nuevo."""
+    with _updating:
+        return _auto_update(wait if failed else 3 * 86400)
+
+
+def _auto_update(wait):
+    mark = ENGINE_DIR / "revisado"
+    try:
+        if time.time() - mark.stat().st_mtime < wait:
+            return False
+    except OSError:
+        pass
+    req = urllib.request.Request("https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest", headers={"User-Agent": "TitanMusical"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        tag = json.loads(r.read().decode("utf-8")).get("tag_name", "")
+
+    def num(v):
+        return [int(x) for x in re.findall(r"\d+", v)]
+    new = num(tag) > num(engine_version()) and not ENGINE_NEW.exists()
+    if new:
+        update_engine()
+    ENGINE_DIR.mkdir(parents=True, exist_ok=True)
+    mark.touch()
+    return new
+
+
+def sound_of(url: str, video: bool):
+    """La liga del sonido de lo que esta tocando (para bajarle la voz)."""
+    if video and url in _calidades:
+        return _calidades[url][1]["url"]
+    hit = _ligas.get(("video", url) if video else url)
+    return hit[0] if hit else None
+
+
+def by_name(title: str) -> str:
+    """El link de una cancion que solo trae su nombre."""
+    r = section(re.sub(r"[^\w ]+", " ", title), 1, 1)
+    if not r:
+        raise RuntimeError("No encontre esa cancion")
+    return r[0]["url"]
+
+
 def update_engine() -> str:
     """Baja el yt-dlp mas nuevo. Se usa al reiniciar la app."""
     ENGINE_DIR.mkdir(parents=True, exist_ok=True)
@@ -81,10 +145,10 @@ def update_engine() -> str:
             if not chunk:
                 break
             f.write(chunk)
-    if tmp.stat().st_size < 500_000:
+    if tmp.stat().st_size < 500_000 or not _zip_ok(tmp):
         tmp.unlink()
         raise RuntimeError("La descarga del motor vino incompleta")
-    os.replace(tmp, ENGINE_FILE)
+    os.replace(tmp, ENGINE_NEW)
     return "Motor de descargas actualizado. Cierra y abre la app para usarlo."
 
 
@@ -347,6 +411,42 @@ def section(query: str, first: int, last: int):
     return [{"title": e.get("title") or "Sin titulo", "channel": e.get("channel") or e.get("uploader") or "",
              "duration": e["duration"], "url": f"https://www.youtube.com/watch?v={e['id']}", "thumb": _thumb_for(e)}
             for e in info.get("entries") or [] if e and e.get("duration") and len(e.get("id") or "") == 11]
+
+
+class MoreResults:
+    """La misma busqueda, de donde se quedo: cada tanda pide nada mas la pagina que sigue."""
+
+    def __init__(self, query, seen):
+        self.query = query
+        self.seen = set(seen)     # links que ya se ven
+        self.it = None
+        self.ended = False
+
+    def next(self, n=20):
+        y = ytdlp()
+        out = []
+        try:
+            if self.it is None:
+                opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
+                        "logger": _Quiet(), "socket_timeout": 20}
+                info = y.YoutubeDL(opts).extract_info(f"ytsearch1000:{self.query}", download=False, process=False)
+                self.it = iter(info.get("entries") or [])
+            while len(out) < n:
+                e = next(self.it, None)
+                if e is None:
+                    self.ended = True
+                    break
+                url = f"https://www.youtube.com/watch?v={e.get('id')}"
+                if len(e.get("id") or "") != 11 or url in self.seen:
+                    continue
+                self.seen.add(url)
+                out.append({"title": e.get("title") or "Sin titulo", "channel": e.get("channel") or e.get("uploader") or "",
+                            "duration": e.get("duration"), "url": url, "thumb": _thumb_for(e)})
+        except Exception:  # noqa
+            self.it = None        # se corto: a la otra empieza de nuevo y se salta lo ya visto
+            if not out:
+                raise
+        return out
 
 
 class Cancelled(Exception):

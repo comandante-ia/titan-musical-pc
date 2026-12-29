@@ -13,13 +13,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 from PySide6.QtCore import Qt, QEvent, QPoint, QRect, QSize, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPen, QPixmap, QTextLayout
-from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QLabel, QLayout, QListWidget, QListWidgetItem,
+from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QLabel, QLayout, QListWidget, QListWidgetItem, QMenu,
                                QProgressBar, QPushButton, QStyledItemDelegate, QStyle, QVBoxLayout, QWidget)
 
-from . import engine
+from . import engine, kids
 from .config import APPDATA, log_error
 from .style import GOLD
-from .ui import down_icon, fmt_time, run_bg
+from .ui import HISTORY, down_icon, fmt_time, run_bg
 
 # (nombre, busqueda). {y} = el ano actual. La primera se arma con tus gustos
 SECTIONS = [
@@ -36,8 +36,10 @@ SECTIONS = [
     ("🎤 Karaoke", "karaoke español exitos"),
     ("🧸 Niños", "canciones infantiles cortas"),
 ]
+KIDS = 100       # de aqui en adelante son las categorias del modo ninos
 BATCH = 20
-MAX_VIDEOS = 150
+MAX_VIDEOS = 500
+MAX_IMAGES = 180        # las miniaturas que se guardan en memoria; las demas se vuelven a pedir
 MAX_TASTES = 40
 LONG = 15 * 60            # las mezclas de horas van al final
 FRESH_FOR = 6 * 3600
@@ -144,7 +146,10 @@ def _for_you(have, titles):
 
 def fetch(i, have, titles):
     """Regresa solo lo nuevo. have = lo que ya se ve (vacio si es desde cero)."""
-    r = _for_you(have, titles) if i == 0 else _genre(SECTIONS[i][1], have)
+    if i >= KIDS:
+        r = [x for x in _genre(kids.SECTIONS[i - KIDS][1], have) if kids.fit(x)]
+    else:
+        r = _for_you(have, titles) if i == 0 else _genre(SECTIONS[i][1], have)
     seen = {x["url"] for x in have}
     new = []
     for x in r:
@@ -216,6 +221,8 @@ class FlowLayout(QLayout):
     def _place(self, r, move):
         x, y, row = r.x(), r.y(), 0
         for it in self.items:
+            if it.isEmpty():
+                continue      # las categorias escondidas no ocupan lugar
             s = it.sizeHint()
             if x > r.x() and x + s.width() > r.x() + r.width():
                 x, y, row = r.x(), y + row + self.gap, 0
@@ -227,6 +234,7 @@ class FlowLayout(QLayout):
 
 
 class Cards(QListWidget):
+    menu_on = Signal(object, object)           # video, punto en la pantalla
     clicked_on = Signal(object, str, object)   # video, zona (ver | oir | bajar), punto en la pantalla
 
     def __init__(self):
@@ -242,6 +250,7 @@ class Cards(QListWidget):
         self.setMouseTracking(True)
         self.verticalScrollBar().setSingleStep(40)
         self.pressed_on = None
+        self.no_down = False     # en el modo ninos no se descarga
         self.fit()
 
     def fit(self):
@@ -262,7 +271,12 @@ class Cards(QListWidget):
         z = zones(self.visualItemRect(it))
         if not z["card"].contains(pos):
             return None, ""
-        return it, next((k for k in ("oir", "bajar") if z[k].contains(pos)), "ver")
+        return it, next((k for k in ("oir", "bajar") if z[k].contains(pos) and not (k == "bajar" and self.no_down)), "ver")
+
+    def contextMenuEvent(self, e):
+        it, _ = self.zone(e.pos())
+        if it is not None:
+            self.menu_on.emit(it.data(Qt.ItemDataRole.UserRole), e.globalPos())
 
     def mousePressEvent(self, e):
         self.pressed_on = self.zone(e.position().toPoint()) if e.button() == Qt.MouseButton.LeftButton else None
@@ -359,6 +373,14 @@ class CardDelegate(QStyledItemDelegate):
             tri.lineTo(c.x() + 11, c.y())
             tri.closeSubpath()
             p.fillPath(tri, QColor("#1a1400"))
+        # por donde vas
+        seen = 0 if win.kids.on else win.history.progress(r["url"])
+        if seen:
+            p.save()
+            p.setClipPath(path)
+            p.fillRect(QRect(img.x(), img.bottom() - 4, img.width(), 5), QColor(255, 255, 255, 70))
+            p.fillRect(QRect(img.x(), img.bottom() - 4, int(img.width() * seen), 5), QColor("#ff2b2b"))
+            p.restore()
         # duracion
         p.setFont(self.f_small)
         fm = QFontMetrics(self.f_small)
@@ -382,14 +404,15 @@ class CardDelegate(QStyledItemDelegate):
                    fm.elidedText(r.get("channel") or "", Qt.TextElideMode.ElideRight, z["channel"].width()))
         # oir y bajar
         hearing = now and not win.online.video
-        for k in ("oir", "bajar"):
+        for k in ("oir",) if self.page.list.no_down else ("oir", "bajar"):
             p.setPen(QPen(QColor(GOLD), 1))
             p.setBrush(QColor("#2b2208") if over and z[k].contains(mouse) else Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(z[k], 14, 14)
         p.setPen(QColor(GOLD))
         p.drawText(z["oir"], Qt.AlignmentFlag.AlignCenter, "▶ Oír" if not hearing else "Cargando" if win.on_loading
                    else "❚❚ Pausa" if win.is_playing else "▶ Seguir")
-        self.down.paint(p, z["bajar"].adjusted(10, 6, -10, -6))
+        if not self.page.list.no_down:
+            self.down.paint(p, z["bajar"].adjusted(10, 6, -10, -6))
         p.restore()
 
     def _two_lines(self, p, rect, text):
@@ -416,6 +439,7 @@ class HomePage(QWidget):
         self.ticket = 0          # para ignorar lo que llegue de una categoria que ya cambiaste
         self.fetching = False
         self.ended = False
+        self.retry_at = 0        # si se corto el internet, no insiste a cada rato
         self.started = False
         self.videos = []
         self.images = OrderedDict()   # link -> miniatura | None (viene en camino) | False (fallo)
@@ -433,12 +457,13 @@ class HomePage(QWidget):
         box = QWidget()
         flow = FlowLayout(box)
         self.group = QButtonGroup(self)
-        for i, (name, _) in enumerate(SECTIONS):
+        names = [(i, n) for i, (n, _) in enumerate(SECTIONS)]
+        names.insert(1, (HISTORY, "🕘 Historial"))
+        for i, name in names + [(KIDS + i, n) for i, (n, _) in enumerate(kids.SECTIONS)]:
             b = QPushButton(name)
             b.setObjectName("chip")
-            b.setStyleSheet("padding: 7px 11px;")
+            b.setStyleSheet("padding: 7px 8px;")
             b.setCheckable(True)
-            b.setChecked(i == 0)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
             b.clicked.connect(lambda _=False, k=i: self.open(k))
             self.group.addButton(b, i)
@@ -454,6 +479,7 @@ class HomePage(QWidget):
         self.list = Cards()
         self.list.setItemDelegate(CardDelegate(self))
         self.list.clicked_on.connect(self.on_click)
+        self.list.menu_on.connect(self.card_menu)
         self.list.verticalScrollBar().valueChanged.connect(self.on_scroll)
         self.list.viewport().installEventFilter(self)
         v.addWidget(self.list, 1)
@@ -466,18 +492,41 @@ class HomePage(QWidget):
         self.hover.setSingleShot(True)
         self.hover.setInterval(500)
         self.hover.timeout.connect(self.prepare)
-        self.show_videos(saved(0))
-        self.paint_state(None)
+        self.set_kids()
 
     # ------------------------------------------------ que se ve
+    def set_kids(self):
+        """Pone las categorias que tocan, segun este o no el modo ninos."""
+        on = self.win.kids.on
+        for b in self.group.buttons():
+            b.setVisible((self.group.id(b) >= KIDS) == on)
+        self.list.no_down = on
+        first = KIDS if on else 0
+        self.group.button(first).setChecked(True)
+        self.section = -1
+        if self.started:
+            self.open(first)
+        else:
+            self.section = first
+            self.show_videos(saved(first))
+            self.paint_state(None)
+
     def start(self):
         """Ya se leyo tu musica: ahora si se puede armar "Para ti"."""
         if not self.started:
             self.started = True
-            if self.section == 0 and (not self.videos or age(0) > FRESH_FOR):
+            if self.section != HISTORY and (not self.videos or age(self.section) > FRESH_FOR):
                 self.fetch(False)
 
     def open(self, i):
+        if i == HISTORY:
+            self.section = i
+            self.ticket += 1
+            self.fetching = False
+            self.net.clear()
+            self.show_videos(self.win.history.rows())
+            self.paint_state("Aquí va a salir lo que oigas y veas,\npara seguirle donde te quedaste.")
+            return
         if i == self.section and self.videos:
             self.refresh()
             return
@@ -491,11 +540,14 @@ class HomePage(QWidget):
             self.fetch(False)
 
     def refresh(self):
+        if self.section == HISTORY:
+            self.open(HISTORY)
+            return
         self.list.scrollToTop()
         self.fetch(False)
 
     def fetch(self, more):
-        if self.fetching or (more and (self.ended or not self.videos or len(self.videos) >= MAX_VIDEOS)):
+        if self.section == HISTORY or self.fetching or (more and (self.ended or not self.videos or len(self.videos) >= MAX_VIDEOS or time.monotonic() < self.retry_at)):
             return
         self.fetching = True
         self.ticket += 1
@@ -518,6 +570,8 @@ class HomePage(QWidget):
         elif new:
             self.ended = False
             self.show_videos(new)
+        elif more and new is None:
+            self.retry_at = time.monotonic() + 5    # se corto: al seguir bajando vuelve a intentar
         elif more:
             self.ended = True
         self.paint_state("No pude traer los videos.\nRevisa tu internet y toca aquí." if new is None
@@ -561,7 +615,7 @@ class HomePage(QWidget):
             self.images.move_to_end(url)
             return self.images[url] or None
         self.images[url] = None
-        while len(self.images) > MAX_VIDEOS + 30:
+        while len(self.images) > MAX_IMAGES:
             self.images.popitem(last=False)
         width = int((self.list.gridSize().width() - 16) * self.devicePixelRatioF())
 
@@ -579,7 +633,33 @@ class HomePage(QWidget):
         if zone == "bajar":
             self.win.download_menu(r, where)
         else:
-            self.win.play_online(r, zone == "ver", self.videos)
+            self.play(r, zone == "ver")
+
+    def play(self, r, video):
+        pos = 0 if self.win.kids.on else self.win.history.resume_at(r["url"], self.section != HISTORY)
+        self.win.play_online(r, video, self.videos, pos)
+
+    def card_menu(self, r, where):
+        if self.win.kids.on:
+            return
+        r = next((x for x in self.videos if x["url"] == r["url"]), r)
+        m = QMenu(self)
+        m.addAction("👁  Ver").triggered.connect(lambda: self.play(r, True))
+        m.addAction("▶  Oír").triggered.connect(lambda: self.play(r, False))
+        m.addAction("🎵  Descargar música").triggered.connect(lambda: self.win.start_download(r, None, "audio"))
+        m.addAction("🎬  Descargar video").triggered.connect(lambda: self.win.start_download(r, None, "video"))
+        m.addAction("🎁  Pasar por WhatsApp").triggered.connect(lambda: self.win.share(r["title"], [(video_id(r["url"]) or "", r["title"])]))
+        if self.win.history.progress(r["url"]):
+            m.addAction("🕘  Quitar del historial").triggered.connect(lambda: self.forget(r))
+        m.exec(where)
+
+    def forget(self, r):
+        self.win.history.remove(r["url"])
+        if self.section == HISTORY:
+            y = self.list.verticalScrollBar().value()
+            self.open(HISTORY)
+            self.list.verticalScrollBar().setValue(y)
+        self.list.viewport().update()
 
     def eventFilter(self, o, e):
         if e.type() == QEvent.Type.MouseMove:

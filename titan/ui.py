@@ -5,13 +5,14 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
 import urllib.request
 from pathlib import Path
 import queue as _queue
 
 from PySide6.QtCore import (Qt, QSize, QUrl, QThread, QThreadPool, QRunnable, QObject, Signal, QTimer, QRect, QPoint, QEvent)
 from PySide6.QtGui import (QCursor, QPen, QPixmap, QIcon, QPainter, QPainterPath, QColor, QFont, QFontMetrics, QShortcut,
-                           QKeySequence, QActionGroup, QGuiApplication)
+                           QKeySequence, QActionGroup, QDesktopServices, QGuiApplication)
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QMediaDevices
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -20,14 +21,17 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                                QFileDialog, QMessageBox, QInputDialog, QPlainTextEdit, QAbstractItemView,
                                QCheckBox, QButtonGroup, QSizePolicy)
 
-from . import engine, library, sesion, updater, usb
+from . import engine, library, lists, sesion, updater, usb
+from .history import History, video_id
+from .kids import Kids
 from .config import (APP_NAME, VERSION, GITHUB_REPO, ERROR_FILE, Settings, base_dir, log_error)
 from .style import QSS, GOLD
 
 # ---------------------------------------------------------------- utilidades
 
 
-HOME = 3   # pagina de Inicio
+HOME = 3      # pagina de Inicio
+HISTORY = 50  # categoria del Inicio
 
 
 class _Sig(QObject):
@@ -214,8 +218,10 @@ class OnlineSong:
     def __init__(self, r, video=False):
         self.video = video
         self.title = r["title"]
-        self.url = r["url"]
+        self.url = r["url"]          # "" = solo se sabe el nombre; se busca al ponerla
         self.thumb = r.get("thumb")
+        self.channel = r.get("channel") or ""
+        self.start = 0               # milisegundo donde empieza
 
 
 def down_icon(color="#d4af37", s=40):
@@ -345,19 +351,28 @@ class VideoPage(QWidget):
         self.quality.setObjectName("outline")
         self.quality.setToolTip("Calidad del video")
         self.quality.clicked.connect(self.pick_quality)
+        self.lyr = QPushButton("🎤 Letra")
+        self.lyr.setObjectName("outline")
+        self.lyr.setToolTip("Ver la letra; el video se queda en chiquito")
+        self.lyr.clicked.connect(win.open_lyrics)
         f = QPushButton("⛶ Pantalla completa")
         f.setObjectName("outline")
         f.clicked.connect(self.toggle_full)
         top.addWidget(b)
         top.addWidget(self.title, 1)
+        top.addWidget(self.lyr)
         top.addWidget(self.speed)
         top.addWidget(self.quality)
         top.addWidget(f)
         self.v.addLayout(top)
-        self.screen = QVideoWidget()
+        # La pantalla flota encima de este hueco: es la misma que se encoge a la ventanita
+        self.hole = QWidget()
+        self.hole.installEventFilter(self)
+        self.v.addWidget(self.hole, 1)
+        self.screen = QVideoWidget(win.root)
         self.screen.setStyleSheet("background:black;")
         self.screen.installEventFilter(self)
-        self.v.addWidget(self.screen, 1)
+        self.screen.hide()
         self.bar = FullBar(self)
         # Un clic pausa y dos llenan la pantalla: se espera tantito para saber cual fue
         self.click = QTimer(self)
@@ -418,6 +433,8 @@ class VideoPage(QWidget):
             self.bar.start()
         else:
             self.bar.stop()
+            self.win.fit_screen()
+            QTimer.singleShot(0, self.win.fit_screen)
 
     def jump(self, ms):
         p = self.win.player
@@ -425,6 +442,12 @@ class VideoPage(QWidget):
             p.setPosition(max(0, min(p.position() + ms, p.duration() - 1000)))
 
     def eventFilter(self, o, e):
+        if o is self.hole:
+            if e.type() in (QEvent.Type.Resize, QEvent.Type.Move):
+                self.win.fit_screen()
+            return False
+        if self.win.mini is not None and not self.win.mini.isHidden():
+            return self.win.mini.eventFilter(o, e)
         if (e.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick)
                 and time.monotonic() - self.opened < 0.6):
             return True   # es el segundo clic de cuando lo abrio con doble clic
@@ -465,6 +488,7 @@ class DownloadWorker(QThread):
         self.settings = settings
         self.q = _queue.Queue()
         self.cancelled = set()
+        self.files = {}       # descarga -> nombres de archivo, para meterlos a su playlist
         self._stop = False
 
     def add(self, did, url, kind="audio"):
@@ -490,7 +514,8 @@ class DownloadWorker(QThread):
                     path = engine.download_video(url, Path(self.settings["video_dir"]), quality, prog, canc)
                     self.done.emit(did, path)
                 else:
-                    engine.download(url, Path(self.settings["music_dir"]), quality, prog, canc)
+                    info = engine.download(url, Path(self.settings["music_dir"]), quality, prog, canc)
+                    self.files[did] = [os.path.basename(f) for f in engine._final_files(info)]
                     self.done.emit(did, "")
             except engine.Cancelled:
                 self.failed.emit(did, "Cancelada", False)
@@ -702,6 +727,11 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(640, 560)
         self.settings = Settings()
         self.store = library.Store()
+        self.history = History()
+        self.mini = None
+        self.kids = Kids()
+        self.noted = 0          # segundo que se apunto en el historial
+        self.dl_lists = {}      # descarga -> playlist a la que va
         self.songs = []
         self.view = []          # canciones visibles
         self.queue = []
@@ -748,18 +778,22 @@ class MainWindow(QMainWindow):
         self.worker.failed.connect(self.on_dl_failed)
         self.worker.start()
 
+        from .novoice import NoVoice
+        self.no_voice = NoVoice(self)
         self.build_ui()
         self.player.setVideoOutput(self.video_page.screen)
+        self.apply_kids()
         self.reload_library()
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self.toggle_play,
                   context=Qt.ShortcutContext.WindowShortcut)
         for k in (Qt.Key.Key_MediaTogglePlayPause, Qt.Key.Key_MediaPlay, Qt.Key.Key_MediaPause, Qt.Key.Key_Pause):
             QShortcut(QKeySequence(k), self, activated=self.toggle_play, context=Qt.ShortcutContext.ApplicationShortcut)
         QTimer.singleShot(4000, lambda: self.check_update(False))
+        QTimer.singleShot(60000, lambda: run_bg(engine.auto_update))
 
     # ------------------------------------------------ construccion UI
     def build_ui(self):
-        root = QWidget()
+        root = self.root = QWidget()
         self.setCentralWidget(root)
         v = QVBoxLayout(root)
         v.setContentsMargins(0, 0, 0, 0)
@@ -809,7 +843,14 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.home)
         self.video_page = VideoPage(self)
         self.pages.addWidget(self.video_page)
-        self.video_from = 0
+        self.video_from = HOME
+        from .extras import LyricsPage, MiniVideo
+        self.lyrics_page = LyricsPage(self)
+        self.pages.addWidget(self.lyrics_page)
+        self.lyrics_from = HOME
+        self.mini = MiniVideo(self, root)
+        self.pages.currentChanged.connect(lambda _: (self.place_video(), QTimer.singleShot(0, self.fit_screen)))
+        self.pages.installEventFilter(self)
 
         # reproductor
         pw = QWidget()
@@ -831,6 +872,20 @@ class MainWindow(QMainWindow):
         info.addWidget(self.p_title)
         info.addWidget(self.p_time)
         pl.addLayout(info, 4)
+        for x in (self.p_cover, self.p_title, self.p_time):
+            x.installEventFilter(self)
+        self.b_video = QPushButton("📺")
+        self.b_video.setObjectName("icon")
+        self.b_video.setToolTip("Regresar al video, donde va")
+        self.b_video.clicked.connect(self.back_to_video)
+        self.b_video.setVisible(False)
+        pl.addWidget(self.b_video)
+        self.b_lyr = QPushButton("🎤")
+        self.b_lyr.setObjectName("icon")
+        self.b_lyr.setToolTip("Letra y karaoke")
+        self.b_lyr.clicked.connect(self.open_lyrics)
+        self.b_lyr.setVisible(False)
+        pl.addWidget(self.b_lyr)
         # descargar lo que estas oyendo o viendo sin regresar a la busqueda
         self.b_dl = QPushButton("Descargar")
         self.b_dl.setObjectName("outline")
@@ -926,6 +981,11 @@ class MainWindow(QMainWindow):
         l.addWidget(self.status)
         self.res_list = QListWidget()
         self.res_list.setSpacing(2)
+        self.res_list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.res_list.verticalScrollBar().setSingleStep(30)
+        self.res_list.verticalScrollBar().valueChanged.connect(self.more_results)
+        self.more = None          # la busqueda que se puede seguir bajando
+        self.more_busy = False
         l.addWidget(self.res_list, 1)
         self.set_status_ready()
         return w
@@ -941,9 +1001,14 @@ class MainWindow(QMainWindow):
         text = self.q.text().strip()
         if not text:
             return
+        if lists.has_link(text):
+            self.q.clear()
+            self.open_link(text)
+            return
         self.status.setText("Buscando...")
+        self.more = None
         self.res_list.clear()
-        run_bg(lambda: engine.search(text), self.on_results, self.on_search_fail)
+        run_bg(lambda: engine.search(text), lambda r: self.on_results(r, text), self.on_search_fail)
 
     def on_search_fail(self, msg):
         link = engine.as_link(self.q.text())
@@ -958,8 +1023,39 @@ class MainWindow(QMainWindow):
             self.status.setText(f"No pude abrir ese link. {engine.explain(msg)}")
             return
         self.status.setText("No pude buscar. Revisa tu internet o usa ⚙ → Actualizar motor de descargas.")
+        self.heal(msg)
 
-    def on_results(self, results):
+    def heal(self, msg):
+        """Algo fallo y no fue el internet: puede que YouTube cambio algo. Se busca callado un motor corregido."""
+        low = msg.lower()
+        if any(k in low for k in engine._RED) or "timed out" in low:
+            return
+        run_bg(lambda: engine.auto_update(True), lambda new: new and self.status.setText(
+            "Bajé un motor más nuevo. Cierra y abre Titan Musical para estrenarlo."))
+
+    def more_results(self, *_):
+        """Al ir bajando salen mas, como en YouTube."""
+        sb, m = self.res_list.verticalScrollBar(), self.more
+        if m is None or m.ended or self.more_busy or len(self.results) >= 400 or sb.value() < sb.maximum() - 2 * self.res_list.height():
+            return
+        self.more_busy = True
+        self.status.setText(f"{len(self.results)} resultados · trayendo más...")
+
+        def came(new):
+            self.more_busy = False
+            if self.more is not m:
+                return      # ya busco otra cosa
+            self.results = self.results + new
+            self.add_results(new)
+            self.status.setText(f"{len(self.results)} resultados · {self.quality_text()}")
+
+        def failed(msg):
+            self.more_busy = False
+            if self.more is m:
+                self.status.setText(f"{len(self.results)} resultados · no pude traer más, revisa tu internet")
+        run_bg(m.next, came, failed)
+
+    def on_results(self, results, text=""):
         self.results = results
         self.res_list.clear()
         self.on_btns = []
@@ -967,6 +1063,11 @@ class MainWindow(QMainWindow):
             self.status.setText("No encontré nada. Prueba con otras palabras.")
             return
         self.status.setText(f"{len(results)} resultados · {self.quality_text()}")
+        self.add_results(results)
+        if text and not engine.as_link(text):
+            self.more = engine.MoreResults(text, [r["url"] for r in results])
+
+    def add_results(self, results):
         for r in results:
             it = QListWidgetItem()
             it.setSizeHint(QSize(100, 74))
@@ -1124,7 +1225,11 @@ class MainWindow(QMainWindow):
         self.dl_empty.setVisible(False)
         self.dl_active += 1
         self.nav_btns[1].setText(f"⬇  Descargas ({self.dl_active})")
-        self.worker.add(did, r["url"], kind)
+        if r["url"]:
+            self.worker.add(did, r["url"], kind)
+        else:       # de una lista que te pasaron, sin link: se busca por su nombre
+            run_bg(lambda: engine.by_name(r["title"]), lambda u: self.worker.add(did, u, kind),
+                   lambda m: self.on_dl_failed(did, "No encontré esa canción"))
 
     def _dl_finish_counter(self):
         self.dl_active = max(0, self.dl_active - 1)
@@ -1138,6 +1243,9 @@ class MainWindow(QMainWindow):
 
     def on_dl_done(self, did, path):
         row = self.dl_rows.get(did)
+        names, playlist = self.worker.files.pop(did, []), self.dl_lists.pop(did, None)
+        if names and playlist:
+            self.store.add_to_playlist(playlist, names)
         if row:
             row[0].setValue(100)
             if path:
@@ -1178,6 +1286,9 @@ class MainWindow(QMainWindow):
             sesion.clear()
 
     def on_dl_failed(self, did, msg, login=False):
+        if not login and msg != "Cancelada":
+            self.heal(msg)
+        self.dl_lists.pop(did, None)
         row = self.dl_rows.get(did)
         if row:
             row[1].setText(f"❌ {msg}")
@@ -1218,7 +1329,15 @@ class MainWindow(QMainWindow):
         l.addLayout(self.chips_box)
         self.info = QLabel("")
         self.info.setObjectName("info")
-        l.addWidget(self.info)
+        il = QHBoxLayout()
+        il.addWidget(self.info, 1)
+        self.b_share = QPushButton("🎁 Pasar por WhatsApp")
+        self.b_share.setObjectName("outline")
+        self.b_share.setToolTip("Mandar esta lista a alguien que tenga Titan Musical")
+        self.b_share.clicked.connect(lambda: self.share_songs(self.info_name, self.view))
+        self.b_share.setVisible(False)
+        il.addWidget(self.b_share)
+        l.addLayout(il)
         self.lst = SongList()
         self.lst.setItemDelegate(SongDelegate(self))
         self.lst.playRequested.connect(self.play_item)
@@ -1233,6 +1352,7 @@ class MainWindow(QMainWindow):
         while self.chips_box.count():
             it = self.chips_box.takeAt(0)
             if it.widget():
+                it.widget().hide()
                 it.widget().deleteLater()
         self.chip_group = QButtonGroup(self)
 
@@ -1299,6 +1419,8 @@ class MainWindow(QMainWindow):
         names = {"recent": "Recientes", "name": "Nombre", "size": "Tamaño"}
         label = {"all": "Todas", "favs": "Favoritas"}.get(self.filter_mode, self.filter_mode[9:])
         self.info.setText(f"{label} · {len(songs)} canciones · {names.get(sort, '')}")
+        self.info_name = label
+        self.b_share.setVisible(self.filter_mode != "all" and bool(songs))
         self.sub.setText(f"J&G · by Jorge · {len(self.songs)} canciones")
 
     def sort_menu(self):
@@ -1318,8 +1440,13 @@ class MainWindow(QMainWindow):
 
     def playlist_menu(self, mode, btn):
         m = QMenu(self)
+        a_share = m.addAction("🎁  Pasar por WhatsApp")
         a = m.addAction("Borrar playlist")
-        if m.exec(btn.mapToGlobal(QPoint(0, btn.height()))) == a:
+        act = m.exec(btn.mapToGlobal(QPoint(0, btn.height())))
+        if act == a_share:
+            by = {s.name: s for s in self.songs}
+            self.share_songs(mode[9:], [by[n] for n in self.store.playlists.get(mode[9:], []) if n in by])
+        elif act == a:
             self.store.delete_playlist(mode[9:])
             self.filter_mode = "all"
             self.rebuild_chips()
@@ -1344,6 +1471,7 @@ class MainWindow(QMainWindow):
             pm.addAction(n)
         pm.addSeparator()
         a_newpl = pm.addAction("+ Nueva playlist...")
+        a_share = m.addAction("🎁  Pasar por WhatsApp")
         a_usb = m.addAction("💾  Copiar a USB")
         a_open = m.addAction("📂  Mostrar en carpeta")
         m.addSeparator()
@@ -1366,6 +1494,8 @@ class MainWindow(QMainWindow):
             if ok and name.strip():
                 self.store.add_to_playlist(name.strip(), [s.name for s in sel])
                 self.rebuild_chips()
+        elif act == a_share:
+            self.share_songs(sel[0].title if len(sel) == 1 else "Mis canciones", sel)
         elif act == a_usb:
             self.open_usb(sel)
         elif act == a_open:
@@ -1416,10 +1546,12 @@ class MainWindow(QMainWindow):
     def play_current(self):
         if not (0 <= self.qidx < len(self.queue)):
             return
+        self.note_history()      # donde se quedo la que estaba
         s = self.queue[self.qidx]
         self.current_path = s.path
         if s.path is None:
-            self.start_online(s)
+            pos, s.start = s.start, 0
+            self.start_online(s, pos=pos)
             return
         self.online = None
         self.on_loading = False
@@ -1429,11 +1561,15 @@ class MainWindow(QMainWindow):
         self.p_title.setText(s.title)
         self.p_cover.setPixmap(cover_pix(s.path, 52))
         self.lst.viewport().update()
+        self.song_changed()
 
     # -- oir sin descargar
     def open_video(self):
         if self.pages.currentWidget() is not self.video_page:
-            self.video_from = self.pages.currentIndex()
+            i = self.pages.currentIndex() if self.pages.currentWidget() is not self.lyrics_page else self.lyrics_from
+            if i <= HOME:
+                self.video_from = i
+        self.mini.closed = False
         self.video_page.opened = time.monotonic()
         self.pages.setCurrentWidget(self.video_page)
 
@@ -1442,9 +1578,265 @@ class MainWindow(QMainWindow):
             self.video_page.toggle_full()
         self.go(min(self.video_from, HOME))
 
-    def play_online(self, r, video=False, results=None):
-        if self.online and self.online.url == r["url"] and self.online.video == video:
-            if video:
+    # -- el video en chiquito y regresar a el
+    def eventFilter(self, o, e):
+        if o is getattr(self, "pages", None):
+            if e.type() in (QEvent.Type.Resize, QEvent.Type.Move):
+                QTimer.singleShot(0, self.mini.settle)
+        elif (e.type() == QEvent.Type.MouseButtonRelease and e.button() == Qt.MouseButton.LeftButton
+                and self.online and o in (self.p_cover, self.p_title, self.p_time)):
+            self.back_to_video()
+        return super().eventFilter(o, e)
+
+    def place_video(self):
+        """En grande si estas en el video; si te saliste, en la esquina."""
+        here = self.pages.currentWidget() is self.video_page
+        show = bool(self.online and self.online.video and not here and not self.mini.closed)
+        if show == self.mini.isHidden():
+            self.mini.settle()
+            self.mini.setVisible(show)
+            self.mini.raise_()
+            s = self.video_page.screen
+            s.setCursor(Qt.CursorShape.PointingHandCursor if show else Qt.CursorShape.ArrowCursor)
+            s.setToolTip("Clic: regresar al video · Arrástralo a otra esquina" if show else "")
+        self.fit_screen()
+        self.b_video.setVisible(self.online is not None and not here)
+        hand = Qt.CursorShape.PointingHandCursor if self.online and not here else Qt.CursorShape.ArrowCursor
+        for x in (self.p_cover, self.p_title, self.p_time):
+            x.setCursor(hand)
+
+    def fit_screen(self):
+        """Acomoda la pantalla de video en su hueco: el grande, el chiquito o ninguno."""
+        if self.mini is None:
+            return      # apenas se esta armando la ventana
+        s = self.video_page.screen
+        if s.isFullScreen():
+            return
+        here = self.pages.currentWidget() is self.video_page
+        hole = self.video_page.hole if here else self.mini.hole
+        if not here and self.mini.isHidden():
+            s.hide()
+            return
+        s.setGeometry(QRect(hole.mapTo(self.root, QPoint(0, 0)), hole.size()))
+        if s.isHidden():
+            s.show()
+        s.raise_()
+
+    def back_to_video(self):
+        """Abre en grande lo que esta sonando, en el segundo donde va."""
+        if self.online is None:
+            return
+        self.open_video()
+        if not self.online.video:
+            self.switch_kind(True)
+
+    def switch_kind(self, video):
+        """De oir a ver (o al reves) sin empezar de nuevo. Sigue sonando mientras se consigue lo otro."""
+        s = self.online
+        s.wanted = video
+        alto = self.settings["watch_quality"]
+        if video:
+            self.video_page.title.setText("Cargando el video · " + s.title)
+
+        def ready(_=None):
+            if self.online is not s or getattr(s, "wanted", None) != video or s.video == video:
+                return
+            for x in self.queue:
+                if x.path is None:
+                    x.video = video
+            self.start_online(s, pos=self.on_retry_pos if self.on_loading else self.player.position())
+
+        def failed(_):
+            if self.online is s and video and not s.video:
+                self.video_page.title.setText("No pude traer el video · " + s.title)
+        if self.on_loading:
+            ready()      # todavia no suena: no hay nada que cuidar
+        else:
+            run_bg(lambda: engine.video_url(s.url, False, alto) if video else engine.stream_url(s.url), ready, failed)
+
+    # -- letra
+    def song_info(self):
+        """(clave, titulo, canal, segundos) de lo que esta puesto, para buscar su letra."""
+        if self.online:
+            return (video_id(self.online.url) or self.online.url or self.online.title, self.online.title, self.online.channel,
+                    self.player.duration() / 1000)
+        s = next((x for x in self.queue if x.path is not None and x.path == self.current_path), None)
+        return (s.name, s.title, s.artist, s.duration) if s else None
+
+    def sound_source(self):
+        if self.online:
+            return engine.sound_of(self.online.url, self.online.video)
+        return str(self.current_path) if self.current_path else None
+
+    def song_changed(self):
+        self.b_lyr.setVisible(not self.kids.on and self.song_info() is not None)
+        if self.pages.currentWidget() is self.lyrics_page:
+            self.lyrics_page.load()
+
+    def open_lyrics(self):
+        if self.kids.on:
+            return
+        if self.pages.currentWidget() is self.lyrics_page:
+            self.close_lyrics()
+            return
+        if self.video_page.screen.isFullScreen():
+            self.video_page.toggle_full()
+        if self.player.playbackRate() != 1:
+            self.video_page.set_speed(1)
+        self.lyrics_from = self.pages.currentIndex()
+        self.mini.closed = False
+        self.pages.setCurrentWidget(self.lyrics_page)
+        self.lyrics_page.load()
+
+    def close_lyrics(self):
+        if self.pages.widget(self.lyrics_from) is self.video_page and self.online and self.online.video:
+            self.open_video()
+        else:
+            self.go(min(self.lyrics_from, HOME))
+
+    # -- historial
+    def note_history(self, pos=None):
+        s = self.online
+        if s and not self.kids.on and (pos is not None or not self.on_loading):
+            self.noted = self.last_pos if pos is None else pos
+            self.history.note(s.url, s.title, s.channel, self.noted, self.player.duration(), s.video)
+
+    def clear_history(self):
+        r = QMessageBox.question(self, "Historial", "¿Borrar todo tu historial? Tus canciones no se tocan.")
+        if r == QMessageBox.StandardButton.Yes:
+            self.history.clear()
+            self.home.refresh() if self.home.section == HISTORY else self.home.list.viewport().update()
+
+    # -- pasar y recibir listas
+    def share_songs(self, name, songs):
+        self.share(name, [(lists.id_in_file(s.path), s.title) for s in songs[:lists.MAX]], len(songs))
+
+    def share(self, name, songs, total=0):
+        text = lists.message(name, songs)
+        QGuiApplication.clipboard().setText(text)
+        box = QMessageBox(self)
+        box.setWindowTitle("Pasar por WhatsApp")
+        box.setText("Listo, ya está copiada." + (f"\nVan las primeras {lists.MAX} de {total}." if total > lists.MAX else ""))
+        box.setInformativeText("Abre WhatsApp, escoge a quién y pégala con Ctrl+V.\nQuien tenga Titan Musical la abre con un toque.")
+        b = box.addButton("Abrir WhatsApp", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Cerrar", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is b:
+            link = "https://wa.me/?text=" + urllib.parse.quote(text)
+            # los links muy largos los corta Windows: ahi se pega a mano
+            QDesktopServices.openUrl(QUrl(link if len(link) < 1900 else "https://web.whatsapp.com/"))
+
+    def paste_list(self):
+        t = QGuiApplication.clipboard().text()
+        if not lists.has_link(t):
+            t, ok = QInputDialog.getText(self, "Abrir una lista", "Pega aquí el mensaje o el link que te pasaron:")
+            if not ok or not t.strip():
+                return
+        self.open_link(t)
+
+    def open_link(self, text):
+        """Una lista que te pasaron (link de WhatsApp)."""
+        if self.kids.on:
+            return
+        self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.raise_()
+        self.activateWindow()
+        d = lists.unpack(text)
+        if d is None:
+            QMessageBox.information(self, "Lista", "A ese link le falta la lista. Pide que te lo pasen otra vez.")
+            return
+        name, songs = d
+        from .extras import ListDialog
+        dlg = ListDialog(self, name, songs)
+        dlg.exec()
+        if dlg.choice == "bajar":
+            self.download_list(name, songs)
+        elif dlg.choice:
+            self.play_online(songs[0], dlg.choice == "ver", songs)
+
+    def download_list(self, name, songs):
+        self.go(1)
+        if len(songs) > 1:
+            self.store.new_playlist(name)
+            self.rebuild_chips()
+        have = {lists.id_of(s["url"]) for s in songs} - {""}
+
+        def go(mine):
+            for s in songs:
+                n = mine.get(lists.id_of(s["url"]))
+                if n:                       # esa ya la tienes: nada mas se acomoda en la lista
+                    if len(songs) > 1:
+                        self.store.add_to_playlist(name, [n])
+                    continue
+                did = self.dl_next
+                if len(songs) > 1:
+                    self.dl_lists[did] = name
+                self.start_download(s)
+        mine = list(self.songs)
+        run_bg(lambda: {i: s.name for s in mine for i in [lists.id_in_file(s.path)] if i in have}, go)
+
+    # -- modo ninos
+    def apply_kids(self):
+        on = self.kids.on
+        for i, b in enumerate(self.nav_btns):
+            b.setVisible(not on or i == HOME)
+        self.video_page.lyr.setVisible(not on)
+        self.video_page.bar.dl.setVisible(not on)
+        self.btn_menu.setText("🔒" if on else "⚙")
+        self.btn_menu.setToolTip("Salir del modo niños" if on else "Ajustes")
+        self.home.set_kids()
+        self.go(HOME)
+
+    def enter_kids(self):
+        if not self.kids.has_pin:
+            a = self.ask_pin("Inventa un PIN de 4 números o más.\nTe lo va a pedir para salir del modo niños:")
+            if a is None:
+                return
+            if len(a) < 4:
+                QMessageBox.information(self, "Modo niños", "El PIN debe tener 4 números o más.")
+                return
+            if self.ask_pin("Escríbelo otra vez:") != a:
+                QMessageBox.information(self, "Modo niños", "No coinciden. Intenta otra vez.")
+                return
+            self.kids.set_pin(a)
+        self.change_kids(True)
+
+    def leave_kids(self):
+        w = self.kids.wait()
+        if w:
+            QMessageBox.information(self, "Modo niños", f"Muchos intentos. Espera {w} segundos.")
+            return
+        a = self.ask_pin("Escribe tu PIN para salir del modo niños:")
+        if a is None:
+            return
+        if self.kids.opens(a):
+            self.change_kids(False)
+        else:
+            QMessageBox.information(self, "Modo niños", "Ese no es el PIN.")
+
+    def ask_pin(self, text):
+        t, ok = QInputDialog.getText(self, "Modo niños", text, QLineEdit.EchoMode.Password)
+        return t.strip() if ok else None
+
+    def change_kids(self, on):
+        self.note_history()
+        if self.video_page.screen.isFullScreen():
+            self.video_page.toggle_full()
+        self.lyrics_page.voice.setChecked(False)
+        self.lyrics_page.toggle_voice(False)
+        self.stop_online()          # lo que sonaba no se queda en la cola del otro modo
+        self.current_path = None
+        self.kids.turn(on)
+        self.apply_kids()
+        self.song_changed()
+
+    def play_online(self, r, video=False, results=None, pos=0):
+        if self.online and self.online.url and self.online.url == r["url"]:
+            if self.online.video != video:
+                if video:
+                    self.open_video()
+                self.switch_kind(video)
+            elif video:
                 self.open_video()
             else:
                 self.toggle_play()
@@ -1454,6 +1846,7 @@ class MainWindow(QMainWindow):
         results = self.results if results is None else results
         self.queue = [OnlineSong(x, video) for x in results]
         self.qidx = next((i for i, x in enumerate(results) if x is r), 0)
+        self.queue[self.qidx].start = pos
         self.on_fails = 0
         self.play_current()
 
@@ -1465,7 +1858,7 @@ class MainWindow(QMainWindow):
         self.player.stop()
         self.player.setSource(QUrl())
         self.p_title.setText(s.title)
-        self.p_time.setText("Cargando...")
+        self.p_time.setText(f"Cargando... sigue en {fmt_time(pos / 1000)}" if pos and not fresh else "Cargando...")
         if s.video:
             self.video_page.title.setText("Cargando · " + s.title)
         if not fresh:
@@ -1475,10 +1868,16 @@ class MainWindow(QMainWindow):
                     urllib.request.Request(s.thumb, headers={"User-Agent": "Mozilla/5.0"}), timeout=15).read(),
                     lambda data: self.online is s and self.p_cover.setPixmap(square_pix(data, 52) or placeholder(52)))
         alto = self.settings["watch_quality"]
-        run_bg(lambda: engine.video_url(s.url, fresh, alto) if s.video else engine.stream_url(s.url, fresh),
-               lambda u: self.on_online_ready(s, u), lambda m: self.on_online_fail(s, m))
+        video = s.video
+
+        def liga():
+            s.url = s.url or engine.by_name(s.title)
+            return engine.video_url(s.url, fresh, alto) if video else engine.stream_url(s.url, fresh)
+        run_bg(liga, lambda u: s.video == video and self.on_online_ready(s, u),
+               lambda m: s.video == video and self.on_online_fail(s, m))
         self.lst.viewport().update()
         self.paint_online()
+        self.song_changed()
 
     def on_online_ready(self, s, liga):
         if self.online is not s or not self.on_loading:
@@ -1492,6 +1891,7 @@ class MainWindow(QMainWindow):
             return
         self.on_loading = False
         self.on_fails += 1
+        self.heal(msg)
         low = msg.lower()
         sin_red = any(k in low for k in engine._RED) or "timed out" in low
         if not sin_red and self.on_fails < 3 and len(self.queue) > 1:
@@ -1518,6 +1918,8 @@ class MainWindow(QMainWindow):
 
     def keep_going(self):
         """Como YouTube: cuando ya casi se acaba la lista se le agrega musica parecida."""
+        if self.kids.on:
+            return   # la radio de YouTube se puede ir a cosas que no son de ninos
         q, s = self.queue, self.online
         if len(q) - 1 - self.qidx > 2 or len(q) > 400 or getattr(self, "on_more", None) is q:
             return
@@ -1543,7 +1945,11 @@ class MainWindow(QMainWindow):
         self.paint_online()
 
     def paint_online(self):
-        self.b_dl.setVisible(self.online is not None)
+        self.b_dl.setVisible(self.online is not None and not self.kids.on)
+        self.place_video()
+        if self.online:
+            self.mini.title.setText(self.online.title)
+            self.mini.play.setText("❚❚" if self.is_playing or self.on_loading else "▶")
         self.home.list.viewport().update()
         url = self.online.url if self.online else None
         for b, u in self.on_btns:
@@ -1555,7 +1961,7 @@ class MainWindow(QMainWindow):
             self.stop_online()   # se arrepintio mientras cargaba
             return
         if self.player.source().isEmpty():
-            if self.view:
+            if self.view and not self.kids.on:
                 self.queue = list(self.view)
                 self.qidx = 0
                 self.play_current()
@@ -1594,6 +2000,9 @@ class MainWindow(QMainWindow):
         if self.on_loading:
             return
         self.last_pos = ms
+        self.lyrics_page.tick(ms)
+        if self.online and self.is_playing and abs(ms - self.noted) >= 10000:
+            self.note_history()
         if not self.seek.isSliderDown():
             self.seek.setValue(ms)
         self.p_time.setText(f"{fmt_time(ms / 1000)} / {fmt_time(self.player.duration() / 1000)}")
@@ -1604,6 +2013,8 @@ class MainWindow(QMainWindow):
     def on_state(self, st):
         self.is_playing = st == QMediaPlayer.PlaybackState.PlayingState
         self.b_play.setText("❚❚" if self.is_playing else "▶")
+        if st == QMediaPlayer.PlaybackState.PausedState:
+            self.note_history()
         self.paint_online()
         self.lst.viewport().update()
 
@@ -1612,7 +2023,9 @@ class MainWindow(QMainWindow):
                                                       QMediaPlayer.MediaStatus.BufferedMedia):
             self.on_loading = False
             self.on_fails = 0
-            self.home.note(self.online.url)
+            if not self.kids.on:
+                self.home.note(self.online.url)
+            self.note_history(self.on_retry_pos)
             if self.online.video:
                 self.video_page.title.setText(self.online.title)
                 self.video_page.show_quality(self.online)
@@ -1623,7 +2036,7 @@ class MainWindow(QMainWindow):
             self.keep_going()
             # deja lista la que sigue para que casi no haya silencio
             sig = self.queue[(self.qidx + 1) % len(self.queue)] if self.queue else None
-            if sig is not None and sig.path is None and sig is not self.online and not self.shuffle:
+            if sig is not None and sig.path is None and sig.url and sig is not self.online and not self.shuffle:
                 alto = self.settings["watch_quality"]
                 run_bg(lambda: engine.video_url(sig.url, False, alto) if sig.video else engine.stream_url(sig.url))
         if (st == QMediaPlayer.MediaStatus.EndOfMedia and self.online
@@ -1631,11 +2044,18 @@ class MainWindow(QMainWindow):
             self.on_online_error()   # no se acabo: se corto el internet a media cancion
             return
         if st == QMediaPlayer.MediaStatus.EndOfMedia:
+            self.note_history(self.player.duration())
             self.next_song()
 
     # ------------------------------------------------ menu de ajustes
     def show_menu(self):
+        if self.kids.on:
+            self.leave_kids()
+            return
         m = QMenu(self)
+        m.addAction("🧸  Modo niños").triggered.connect(self.enter_kids)
+        m.addAction("🎁  Abrir una lista que me pasaron").triggered.connect(self.paste_list)
+        m.addSeparator()
         qm = m.addMenu(f"🎚  Calidad de audio: {self.settings['quality']} kbps")
         grp = QActionGroup(qm)
         for q in ("320", "256", "192", "128"):
@@ -1677,6 +2097,7 @@ class MainWindow(QMainWindow):
         m.addAction("📂  Carpeta de música...").triggered.connect(self.change_folder)
         m.addAction("🎬  Carpeta de videos...").triggered.connect(self.change_video_folder)
         m.addAction("💾  Copiar música a USB").triggered.connect(lambda: self.open_usb())
+        m.addAction("🕘  Borrar mi historial").triggered.connect(self.clear_history)
         m.addSeparator()
         m.addAction("⬆  Buscar actualización de la app").triggered.connect(lambda: self.check_update(True))
         m.addAction("⚙  Actualizar motor de descargas").triggered.connect(self.update_engine)
@@ -1753,6 +2174,8 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------ auto-actualizacion
     def check_update(self, manual):
+        if self.kids.on:
+            return
         def done(res):
             if res is None:
                 if manual:
@@ -1781,6 +2204,8 @@ class MainWindow(QMainWindow):
         QApplication.quit()
 
     def closeEvent(self, e):
+        self.note_history()
+        self.no_voice.turn(False)
         self.home.close_pools()
         self.player.stop()
         self.worker.stop()
