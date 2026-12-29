@@ -4,6 +4,7 @@ import importlib.machinery
 import os
 import re
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -278,8 +279,17 @@ def _lista_video(url, alto) -> str:
                    % (a["url"], int((v.get("tbr") or 1500) * 1000), v["vcodec"], v["url"]))
 
 
+_candados = {}
+
+
 def video_url(url: str, fresh=False, alto=720) -> str:
     """Video con sonido para verlo sin bajarlo."""
+    # si ya se esta preparando ese mismo video se espera a que quede, en vez de pedirlo dos veces
+    with _candados.setdefault(url, threading.Lock()):
+        return _video_url(url, fresh, alto)
+
+
+def _video_url(url, fresh, alto):
     if not fresh and url in _calidades and _calidades[url][2] > time.time():
         return _lista_video(url, alto)
     clave = ("video", url)
@@ -326,6 +336,17 @@ def similar(url: str, n: int = 25):
     return [{"title": e.get("title") or "Sin titulo", "channel": e.get("channel") or "", "duration": e["duration"],
              "url": f"https://www.youtube.com/watch?v={e['id']}", "thumb": _thumb_for(e)}
             for e in info.get("entries") or [] if e and e.get("duration") and e["duration"] <= 900]
+
+
+def section(query: str, first: int, last: int):
+    """Resultados del first al last de una busqueda, para el Inicio. Sin transmisiones en vivo."""
+    y = ytdlp()
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
+            "logger": _Quiet(), "socket_timeout": 20, "playlist_items": f"{first}:{last}"}
+    info = _extrae(y, opts, f"ytsearch{last}:{query}", False)
+    return [{"title": e.get("title") or "Sin titulo", "channel": e.get("channel") or e.get("uploader") or "",
+             "duration": e["duration"], "url": f"https://www.youtube.com/watch?v={e['id']}", "thumb": _thumb_for(e)}
+            for e in info.get("entries") or [] if e and e.get("duration") and len(e.get("id") or "") == 11]
 
 
 class Cancelled(Exception):

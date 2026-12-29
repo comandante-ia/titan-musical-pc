@@ -1,0 +1,610 @@
+"""Pantalla de Inicio: categorias arriba y videos abajo, que no se acaban.
+
+Sin cuenta: "Para ti" se arma con lo que oyes en ESTA compu (se guarda aqui y no se
+manda a ningun lado mas que la busqueda normal a YouTube). Es el mismo Inicio de la APK.
+"""
+import json
+import random
+import re
+import time
+import urllib.request
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+
+from PySide6.QtCore import Qt, QEvent, QPoint, QRect, QSize, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPen, QPixmap, QTextLayout
+from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QLabel, QLayout, QListWidget, QListWidgetItem,
+                               QProgressBar, QPushButton, QStyledItemDelegate, QStyle, QVBoxLayout, QWidget)
+
+from . import engine
+from .config import APPDATA, log_error
+from .style import GOLD
+from .ui import down_icon, fmt_time, run_bg
+
+# (nombre, busqueda). {y} = el ano actual. La primera se arma con tus gustos
+SECTIONS = [
+    ("✨ Para ti", None),
+    ("🔥 Estrenos", "estrenos musica mexicana {y} video oficial"),
+    ("🎺 Banda", "banda sinaloense exitos {y} video oficial"),
+    ("🤠 Norteñas", "norteñas exitos {y} video oficial"),
+    ("🎻 Mariachi", "mariachi exitos video oficial"),
+    ("💃 Cumbias", "cumbias exitos {y} video oficial"),
+    ("❤ Románticas", "musica romantica en español video oficial"),
+    ("🎸 Rock", "rock en español clasicos video oficial"),
+    ("🎧 Reggaetón", "reggaeton exitos {y} video oficial"),
+    ("🙏 Cristiana", "musica cristiana {y} video oficial"),
+    ("🎤 Karaoke", "karaoke español exitos"),
+    ("🧸 Niños", "canciones infantiles cortas"),
+]
+BATCH = 20
+MAX_VIDEOS = 150
+MAX_TASTES = 40
+LONG = 15 * 60            # las mezclas de horas van al final
+FRESH_FOR = 6 * 3600
+CACHE = APPDATA / "inicio"
+TASTES = APPDATA / "gustos.json"
+
+
+# ---------------------------------------------------------------- tus gustos y lo guardado
+
+def _read(path, empty):
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+        return d if isinstance(d, type(empty)) else empty
+    except Exception:
+        return empty
+
+
+def _write(path, data):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as e:
+        log_error(f"Inicio: {e}")
+
+
+def video_id(url):
+    m = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", url or "")
+    return m.group(1) if m else None
+
+
+def note(url):
+    """Apunta lo que oiste para armar "Para ti"."""
+    vid = video_id(url)
+    if vid:
+        g = [x for x in _read(TASTES, []) if x != vid]
+        _write(TASTES, [vid] + g[:MAX_TASTES - 1])
+
+
+def _cache_file(i):
+    return CACHE / f"inicio_{i}.json"
+
+
+def saved(i):
+    return [r for r in _read(_cache_file(i), []) if isinstance(r, dict) and r.get("url") and r.get("title")]
+
+
+def age(i):
+    try:
+        return time.time() - _cache_file(i).stat().st_mtime
+    except OSError:
+        return float("inf")
+
+
+# ---------------------------------------------------------------- traer de internet
+
+def _mix(lists):
+    """Una de cada lista, para que no salga todo lo mismo junto."""
+    out = []
+    for i in range(max((len(x) for x in lists), default=0)):
+        out += [x[i] for x in lists if i < len(x)]
+    return out
+
+
+def _all(fn, items):
+    """La misma pregunta para varias al mismo tiempo; una mala no tumba a las demas."""
+    def one(x):
+        try:
+            return fn(x)
+        except Exception as e:  # noqa
+            log_error(f"Inicio: {e}")
+            return None
+    if not items:
+        return []
+    with ThreadPoolExecutor(3) as ex:
+        return [r for r in ex.map(one, items) if r]
+
+
+def _genre(query, have):
+    first = len(have) + 1
+    r = engine.section(query.format(y=time.localtime().tm_year), first, first + BATCH - 1)
+    return [x for x in r if x["duration"] <= LONG] + [x for x in r if x["duration"] > LONG]
+
+
+def _for_you(have, titles):
+    if have:   # seguir bajando: mas de lo que va saliendo
+        seeds = [video_id(x["url"]) for x in have[::-3][:2]]
+    else:
+        g = _read(TASTES, [])
+        if len(g) < 3:
+            # primera vez: se parte de tus canciones descargadas
+            names = [n for n in (re.sub(r"[^\w ]+", " ", t).strip() for t in titles) if n][:3 - len(g)]
+            for r in _all(lambda n: engine.section(n, 1, 1), names):
+                vid = video_id(r[0]["url"])
+                if vid not in g:
+                    g.append(vid)
+        rest = g[1:]
+        random.shuffle(rest)
+        seeds = g[:1] + rest[:2]
+    r = _mix(_all(lambda v: engine.similar(f"https://www.youtube.com/watch?v={v}", 24 if len(seeds) == 1 else 13), seeds))
+    return r if r or have else _genre(SECTIONS[1][1], have)
+
+
+def fetch(i, have, titles):
+    """Regresa solo lo nuevo. have = lo que ya se ve (vacio si es desde cero)."""
+    r = _for_you(have, titles) if i == 0 else _genre(SECTIONS[i][1], have)
+    seen = {x["url"] for x in have}
+    new = []
+    for x in r:
+        if x["url"] not in seen:
+            seen.add(x["url"])
+            new.append(x)
+    if new and not have:
+        _write(_cache_file(i), new)
+    return new
+
+
+def _load_image(url, width):
+    """La miniatura ya recortada a 16:9 y del tamano que se ocupa."""
+    vid = video_id(url)
+    req = urllib.request.Request(f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg", headers={"User-Agent": "Mozilla/5.0"})
+    img = QImage.fromData(urllib.request.urlopen(req, timeout=15).read())
+    if img.isNull():
+        raise ValueError("miniatura vacia")
+    h = img.width() * 9 // 16
+    img = img.copy(0, max(0, (img.height() - h) // 2), img.width(), min(h, img.height()))
+    return img.scaledToWidth(min(width, img.width()), Qt.TransformationMode.SmoothTransformation)
+
+
+# ---------------------------------------------------------------- pantalla
+
+class FlowLayout(QLayout):
+    """Acomoda los botones en fila y baja al siguiente renglon cuando ya no caben."""
+
+    def __init__(self, parent=None, gap=6):
+        super().__init__(parent)
+        self.items = []
+        self.gap = gap
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, it):
+        self.items.append(it)
+
+    def count(self):
+        return len(self.items)
+
+    def itemAt(self, i):
+        return self.items[i] if 0 <= i < len(self.items) else None
+
+    def takeAt(self, i):
+        return self.items.pop(i) if 0 <= i < len(self.items) else None
+
+    def expandingDirections(self):
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, w):
+        return self._place(QRect(0, 0, w, 0), False)
+
+    def setGeometry(self, r):
+        super().setGeometry(r)
+        self._place(r, True)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        s = QSize()
+        for it in self.items:
+            s = s.expandedTo(it.minimumSize())
+        return s
+
+    def _place(self, r, move):
+        x, y, row = r.x(), r.y(), 0
+        for it in self.items:
+            s = it.sizeHint()
+            if x > r.x() and x + s.width() > r.x() + r.width():
+                x, y, row = r.x(), y + row + self.gap, 0
+            if move:
+                it.setGeometry(QRect(QPoint(x, y), s))
+            x += s.width() + self.gap
+            row = max(row, s.height())
+        return y + row - r.y()
+
+
+class Cards(QListWidget):
+    clicked_on = Signal(object, str, object)   # video, zona (ver | oir | bajar), punto en la pantalla
+
+    def __init__(self):
+        super().__init__()
+        self.setViewMode(QListWidget.ViewMode.IconMode)
+        self.setMovement(QListWidget.Movement.Static)
+        self.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.setUniformItemSizes(True)
+        self.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setMouseTracking(True)
+        self.verticalScrollBar().setSingleStep(40)
+        self.pressed_on = None
+        self.fit()
+
+    def fit(self):
+        w = max(200, self.viewport().width() - 2)
+        cell = w // max(1, round(w / 310))
+        size = QSize(cell, (cell - 16) * 9 // 16 + 100)
+        if size != self.gridSize():
+            self.setGridSize(size)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.fit()
+
+    def zone(self, pos):
+        it = self.itemAt(pos)
+        if it is None:
+            return None, ""
+        z = zones(self.visualItemRect(it))
+        if not z["card"].contains(pos):
+            return None, ""
+        return it, next((k for k in ("oir", "bajar") if z[k].contains(pos)), "ver")
+
+    def mousePressEvent(self, e):
+        self.pressed_on = self.zone(e.position().toPoint()) if e.button() == Qt.MouseButton.LeftButton else None
+        super().mousePressEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        super().mouseReleaseEvent(e)
+        pos = e.position().toPoint()
+        it, z = self.zone(pos)
+        was, self.pressed_on = self.pressed_on, None
+        if e.button() == Qt.MouseButton.LeftButton and it is not None and was and was[0] is it and was[1] == z:
+            self.clicked_on.emit(it.data(Qt.ItemDataRole.UserRole), z, self.viewport().mapToGlobal(pos))
+
+    def mouseMoveEvent(self, e):
+        super().mouseMoveEvent(e)
+        it, _ = self.zone(e.position().toPoint())
+        self.viewport().setCursor(Qt.CursorShape.PointingHandCursor if it else Qt.CursorShape.ArrowCursor)
+        self.viewport().update()
+
+    def keyPressEvent(self, e):
+        it = self.currentItem()
+        if e.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and it is not None:
+            self.clicked_on.emit(it.data(Qt.ItemDataRole.UserRole), "ver", self.viewport().mapToGlobal(QPoint(0, 0)))
+            return
+        super().keyPressEvent(e)
+
+
+def zones(r):
+    """Donde va cada cosa dentro de la tarjeta."""
+    card = r.adjusted(4, 4, -4, -4)
+    img = QRect(card.x() + 4, card.y() + 4, card.width() - 8, (card.width() - 8) * 9 // 16)
+    y = card.bottom() - 34
+    down = QRect(card.right() - 40, y, 36, 28)
+    hear = QRect(down.left() - 88, y, 82, 28)
+    return {"card": card, "img": img, "title": QRect(img.x() + 2, img.bottom() + 6, img.width() - 4, 40),
+            "channel": QRect(img.x() + 2, y, hear.left() - img.x() - 8, 28), "oir": hear, "bajar": down}
+
+
+class CardDelegate(QStyledItemDelegate):
+    def __init__(self, page):
+        super().__init__(page)
+        self.page = page
+        self.down = down_icon()
+        self.f_title = self._font(10.5)
+        self.f_small = self._font(9)
+
+    @staticmethod
+    def _font(size):
+        f = QFont("Segoe UI")
+        f.setPointSizeF(size)
+        f.setBold(True)
+        return f
+
+    def sizeHint(self, opt, idx):
+        return self.page.list.gridSize()
+
+    def paint(self, p, opt, idx):
+        r = idx.data(Qt.ItemDataRole.UserRole)
+        win = self.page.win
+        z = zones(opt.rect)
+        mouse = self.page.list.viewport().mapFromGlobal(self.page.cursor().pos())
+        over = bool(opt.state & QStyle.StateFlag.State_MouseOver)
+        now = win.online is not None and win.online.url == r["url"]
+        p.save()
+        p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform)
+        if over or now:
+            p.setPen(QPen(QColor(GOLD), 1.4) if now else Qt.PenStyle.NoPen)
+            p.setBrush(QColor(255, 255, 255, 16))
+            p.drawRoundedRect(z["card"], 14, 14)
+        img = z["img"]
+        path = QPainterPath()
+        path.addRoundedRect(img, 12, 12)
+        p.save()
+        p.setClipPath(path)
+        pm = self.page.image(r["url"])
+        if pm:
+            p.drawPixmap(img, pm)
+        else:
+            p.fillRect(img, QColor("#1b1b20"))
+            p.setPen(QColor("#5a4a14"))
+            p.setFont(QFont("Segoe UI", 26))
+            p.drawText(img, Qt.AlignmentFlag.AlignCenter, "♪")
+        if over and img.contains(mouse):
+            p.fillRect(img, QColor(0, 0, 0, 70))
+        p.restore()
+        if over and img.contains(mouse):
+            c = img.center()
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(GOLD))
+            p.drawEllipse(c, 23, 23)
+            tri = QPainterPath()
+            tri.moveTo(c.x() - 6, c.y() - 10)
+            tri.lineTo(c.x() - 6, c.y() + 10)
+            tri.lineTo(c.x() + 11, c.y())
+            tri.closeSubpath()
+            p.fillPath(tri, QColor("#1a1400"))
+        # duracion
+        p.setFont(self.f_small)
+        fm = QFontMetrics(self.f_small)
+        s = int(r.get("duration") or 0)
+        if s:
+            t = f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else fmt_time(s)
+            w = fm.horizontalAdvance(t) + 12
+            b = QRect(img.right() - w - 6, img.bottom() - 27, w, 20)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(0, 0, 0, 200))
+            p.drawRoundedRect(b, 5, 5)
+            p.setPen(QColor("#ffffff"))
+            p.drawText(b, Qt.AlignmentFlag.AlignCenter, t)
+        # titulo en dos renglones
+        p.setPen(QColor(GOLD) if now else QColor("#ffffff"))
+        p.setFont(self.f_title)
+        self._two_lines(p, z["title"], r["title"])
+        p.setFont(self.f_small)
+        p.setPen(QColor("#9a9a9a"))
+        p.drawText(z["channel"], Qt.AlignmentFlag.AlignVCenter,
+                   fm.elidedText(r.get("channel") or "", Qt.TextElideMode.ElideRight, z["channel"].width()))
+        # oir y bajar
+        hearing = now and not win.online.video
+        for k in ("oir", "bajar"):
+            p.setPen(QPen(QColor(GOLD), 1))
+            p.setBrush(QColor("#2b2208") if over and z[k].contains(mouse) else Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(z[k], 14, 14)
+        p.setPen(QColor(GOLD))
+        p.drawText(z["oir"], Qt.AlignmentFlag.AlignCenter, "▶ Oír" if not hearing else "Cargando" if win.on_loading
+                   else "❚❚ Pausa" if win.is_playing else "▶ Seguir")
+        self.down.paint(p, z["bajar"].adjusted(10, 6, -10, -6))
+        p.restore()
+
+    def _two_lines(self, p, rect, text):
+        fm = QFontMetrics(self.f_title)
+        lay = QTextLayout(text, self.f_title)
+        lay.beginLayout()
+        line = lay.createLine()
+        line.setLineWidth(rect.width())
+        # Qt cuenta en utf-16 (un emoji vale 2) y Python no
+        cut = len(text.encode("utf-16-le")[:line.textLength() * 2].decode("utf-16-le", "ignore"))
+        lay.endLayout()
+        h = rect.height() // 2
+        p.drawText(QRect(rect.x(), rect.y(), rect.width(), h), Qt.AlignmentFlag.AlignVCenter, text[:cut].rstrip())
+        if text[cut:].strip():
+            p.drawText(QRect(rect.x(), rect.y() + h, rect.width(), h), Qt.AlignmentFlag.AlignVCenter,
+                       fm.elidedText(text[cut:].strip(), Qt.TextElideMode.ElideRight, rect.width()))
+
+
+class HomePage(QWidget):
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.section = 0
+        self.ticket = 0          # para ignorar lo que llegue de una categoria que ya cambiaste
+        self.fetching = False
+        self.ended = False
+        self.started = False
+        self.videos = []
+        self.images = OrderedDict()   # link -> miniatura | None (viene en camino) | False (fallo)
+        self.net = QThreadPool(self)
+        self.net.setMaxThreadCount(2)
+        self.pics = QThreadPool(self)
+        self.pics.setMaxThreadCount(4)
+        self.ahead = QThreadPool(self)
+        self.ahead.setMaxThreadCount(1)
+        self.prepared = {}       # link -> hora en que se preparo
+
+        v = QVBoxLayout(self)
+        v.setContentsMargins(18, 10, 12, 0)
+        v.setSpacing(6)
+        box = QWidget()
+        flow = FlowLayout(box)
+        self.group = QButtonGroup(self)
+        for i, (name, _) in enumerate(SECTIONS):
+            b = QPushButton(name)
+            b.setObjectName("chip")
+            b.setStyleSheet("padding: 7px 11px;")
+            b.setCheckable(True)
+            b.setChecked(i == 0)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _=False, k=i: self.open(k))
+            self.group.addButton(b, i)
+            flow.addWidget(b)
+        v.addWidget(box)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 0)
+        self.bar.setFixedHeight(3)
+        keep = self.bar.sizePolicy()
+        keep.setRetainSizeWhenHidden(True)
+        self.bar.setSizePolicy(keep)
+        v.addWidget(self.bar)
+        self.list = Cards()
+        self.list.setItemDelegate(CardDelegate(self))
+        self.list.clicked_on.connect(self.on_click)
+        self.list.verticalScrollBar().valueChanged.connect(self.on_scroll)
+        self.list.viewport().installEventFilter(self)
+        v.addWidget(self.list, 1)
+        self.empty = QPushButton("", self.list)
+        self.empty.setStyleSheet("background:transparent;color:#9a9a9a;font-size:16px;")
+        self.empty.clicked.connect(lambda: self.fetch(False))
+
+        # si dejas el mouse sobre un video se va preparando, para que abra mas rapido
+        self.hover = QTimer(self)
+        self.hover.setSingleShot(True)
+        self.hover.setInterval(500)
+        self.hover.timeout.connect(self.prepare)
+        self.show_videos(saved(0))
+        self.paint_state(None)
+
+    # ------------------------------------------------ que se ve
+    def start(self):
+        """Ya se leyo tu musica: ahora si se puede armar "Para ti"."""
+        if not self.started:
+            self.started = True
+            if self.section == 0 and (not self.videos or age(0) > FRESH_FOR):
+                self.fetch(False)
+
+    def open(self, i):
+        if i == self.section and self.videos:
+            self.refresh()
+            return
+        self.section = i
+        self.ticket += 1
+        self.fetching = self.ended = False
+        self.net.clear()
+        self.show_videos(saved(i))   # lo de la vez pasada sale al instante
+        self.paint_state(None)
+        if not self.videos or age(i) > FRESH_FOR:
+            self.fetch(False)
+
+    def refresh(self):
+        self.list.scrollToTop()
+        self.fetch(False)
+
+    def fetch(self, more):
+        if self.fetching or (more and (self.ended or not self.videos or len(self.videos) >= MAX_VIDEOS)):
+            return
+        self.fetching = True
+        self.ticket += 1
+        t, i, have = self.ticket, self.section, list(self.videos) if more else []
+        songs = sorted(self.win.songs, key=lambda s: (not self.win.store.is_fav(s.name), -s.mtime))
+        titles = [f"{s.title} {s.artist}" for s in songs[:3]]
+        self.paint_state(None)
+
+        def failed(m):
+            log_error(f"Inicio: {m}")
+            self.arrived(t, more, None)
+        run_bg(lambda: fetch(i, have, titles), lambda r: self.arrived(t, more, r), failed, self.net)
+
+    def arrived(self, t, more, new):
+        if t != self.ticket:
+            return
+        self.fetching = False
+        if new and more:
+            self.add(new)
+        elif new:
+            self.ended = False
+            self.show_videos(new)
+        elif more:
+            self.ended = True
+        self.paint_state("No pude traer los videos.\nRevisa tu internet y toca aquí." if new is None
+                         else "No encontré videos.\nToca aquí para intentar otra vez.")
+
+    def show_videos(self, videos):
+        self.videos = []
+        self.list.clear()
+        for u in [u for u, pm in self.images.items() if pm is False]:
+            del self.images[u]   # las miniaturas que fallaron se vuelven a pedir
+        self.add(videos)
+        self.list.scrollToTop()
+
+    def add(self, videos):
+        self.videos += videos
+        for r in videos:
+            it = QListWidgetItem(r["title"])   # para lectores de pantalla; lo que se ve lo pinta CardDelegate
+            it.setData(Qt.ItemDataRole.UserRole, r)
+            self.list.addItem(it)
+
+    def paint_state(self, msg):
+        self.bar.setVisible(self.fetching)
+        self.empty.setVisible(not self.videos)
+        self.empty.setText("Preparando tu música..." if self.fetching or msg is None else msg)
+        self.center_empty()
+
+    def center_empty(self):
+        self.empty.setGeometry(0, max(0, self.list.height() // 2 - 50), self.list.width(), 90)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        QTimer.singleShot(0, self.center_empty)
+
+    def on_scroll(self, y):
+        if y > 0 and y >= self.list.verticalScrollBar().maximum() - 2 * self.list.gridSize().height():
+            self.fetch(True)
+
+    # ------------------------------------------------ miniaturas
+    def image(self, url):
+        if url in self.images:
+            self.images.move_to_end(url)
+            return self.images[url] or None
+        self.images[url] = None
+        while len(self.images) > MAX_VIDEOS + 30:
+            self.images.popitem(last=False)
+        width = int((self.list.gridSize().width() - 16) * self.devicePixelRatioF())
+
+        def ok(img):
+            self.images[url] = QPixmap.fromImage(img)
+            self.list.viewport().update()
+        run_bg(lambda: _load_image(url, width), ok, lambda m: self.images.__setitem__(url, False), self.pics)
+        return None
+
+    # ------------------------------------------------ lo que se toca
+    def on_click(self, r, zone, where):
+        self.hover.stop()
+        # Qt regresa una copia: se busca el mismo de la lista
+        r = next((x for x in self.videos if x["url"] == r["url"]), r)
+        if zone == "bajar":
+            self.win.download_menu(r, where)
+        else:
+            self.win.play_online(r, zone == "ver", self.videos)
+
+    def eventFilter(self, o, e):
+        if e.type() == QEvent.Type.MouseMove:
+            self.hover.start()
+        elif e.type() in (QEvent.Type.Leave, QEvent.Type.Wheel):
+            self.hover.stop()
+        return super().eventFilter(o, e)
+
+    def prepare(self):
+        it, _ = self.list.zone(self.list.viewport().mapFromGlobal(self.cursor().pos()))
+        now = time.time()
+        self.prepared = {u: t for u, t in self.prepared.items() if now - t < 3600}
+        # uno a la vez y con tope, para no llenar de preguntas a YouTube
+        if it is None or not self.isVisible() or self.win.on_loading or self.ahead.activeThreadCount() or len(self.prepared) >= 40:
+            return
+        url = it.data(Qt.ItemDataRole.UserRole)["url"]
+        if url in self.prepared:
+            return
+        self.prepared[url] = now
+        height = self.win.settings["watch_quality"]
+        run_bg(lambda: engine.video_url(url, False, height), pool=self.ahead)
+
+    note = staticmethod(note)
+
+    def close_pools(self):
+        self.hover.stop()
+        for p in (self.net, self.pics, self.ahead):
+            p.clear()

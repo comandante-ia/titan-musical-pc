@@ -27,6 +27,9 @@ from .style import QSS, GOLD
 # ---------------------------------------------------------------- utilidades
 
 
+HOME = 3   # pagina de Inicio
+
+
 class _Sig(QObject):
     ok = Signal(object)
     fail = Signal(str)
@@ -52,7 +55,7 @@ class _Fn(QRunnable):
 _alive = set()
 
 
-def run_bg(fn, ok=None, fail=None):
+def run_bg(fn, ok=None, fail=None, pool=None):
     t = _Fn(fn)
     _alive.add(t)
     if ok:
@@ -61,7 +64,7 @@ def run_bg(fn, ok=None, fail=None):
         t.s.fail.connect(fail)
     t.s.ok.connect(lambda *_: _alive.discard(t))
     t.s.fail.connect(lambda *_: _alive.discard(t))
-    QThreadPool.globalInstance().start(t)
+    (pool or QThreadPool.globalInstance()).start(t)
 
 
 def fmt_time(sec):
@@ -363,6 +366,7 @@ class VideoPage(QWidget):
         self.click.timeout.connect(self.one_click)
         self.clicked_pause = False
         self.double = False
+        self.opened = 0.0
 
     def pick_quality(self):
         s = self.win.online
@@ -421,6 +425,9 @@ class VideoPage(QWidget):
             p.setPosition(max(0, min(p.position() + ms, p.duration() - 1000)))
 
     def eventFilter(self, o, e):
+        if (e.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick)
+                and time.monotonic() - self.opened < 0.6):
+            return True   # es el segundo clic de cuando lo abrio con doble clic
         if e.type() == QEvent.Type.MouseButtonPress and e.button() == Qt.MouseButton.LeftButton:
             self.clicked_pause = self.double = False
         if e.type() == QEvent.Type.MouseButtonRelease and e.button() == Qt.MouseButton.LeftButton:
@@ -797,6 +804,9 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.build_search_page())
         self.pages.addWidget(self.build_downloads_page())
         self.pages.addWidget(self.build_library_page())
+        from .home import HomePage   # aqui, porque home.py usa cosas de este archivo
+        self.home = HomePage(self)
+        self.pages.addWidget(self.home)
         self.video_page = VideoPage(self)
         self.pages.addWidget(self.video_page)
         self.video_from = 0
@@ -866,20 +876,29 @@ class MainWindow(QMainWindow):
         nl.addStretch(1)
         self.nav_group = QButtonGroup(self)
         self.nav_btns = []
-        for i, (ic, tx) in enumerate([("🔍", "Buscar"), ("⬇", "Descargas"), ("🎵", "Mi Música")]):
+        for i, (ic, tx) in enumerate([("🔍", "Buscar"), ("⬇", "Descargas"), ("🎵", "Mi Música"), ("🏠", "Inicio")]):
             bt = QToolButton()
             bt.setObjectName("navbtn")
             bt.setText(f"{ic}  {tx}")
             bt.setCheckable(True)
             bt.setCursor(Qt.CursorShape.PointingHandCursor)
-            bt.clicked.connect(lambda _=False, k=i: self.go(k))
+            bt.clicked.connect(lambda _=False, k=i: self.on_nav(k))
             self.nav_group.addButton(bt)
-            nl.addWidget(bt)
+            if i == HOME:   # es la pagina 3, pero se ve primero
+                nl.insertSpacing(1, 16)
+                nl.insertWidget(1, bt)
+            else:
+                nl.addWidget(bt)
+                nl.addSpacing(16)
             self.nav_btns.append(bt)
-            nl.addSpacing(16)
         nl.addStretch(1)
         v.addWidget(nav)
-        self.go(2)
+        self.go(HOME)
+
+    def on_nav(self, i):
+        if i == HOME and self.pages.currentIndex() == HOME:
+            self.home.refresh()   # tocar Inicio estando en Inicio trae cosas nuevas
+        self.go(i)
 
     def go(self, i):
         if self.player.playbackRate() != 1:
@@ -1050,6 +1069,12 @@ class MainWindow(QMainWindow):
             m.addAction(texto).triggered.connect(lambda _=False, k=kind: self.download_playing(r, k))
         alto = m.sizeHint().height()
         m.exec(btn.mapToGlobal(QPoint(0, -alto - 4)))
+
+    def download_menu(self, r, where):
+        m = QMenu(self)
+        for texto, kind in (("🎵  Música (MP3)", "audio"), ("🎬  Video", "video")):
+            m.addAction(texto).triggered.connect(lambda _=False, k=kind: self.start_download(r, None, k))
+        m.exec(where)
 
     def download_playing(self, r, kind):
         self.start_download(r, None, kind)
@@ -1244,6 +1269,7 @@ class MainWindow(QMainWindow):
         self.songs = songs
         self.rebuild_chips()
         self.refresh_view()
+        self.home.start()
 
     def refresh_view(self):
         sort = self.settings["sort"]
@@ -1408,14 +1434,15 @@ class MainWindow(QMainWindow):
     def open_video(self):
         if self.pages.currentWidget() is not self.video_page:
             self.video_from = self.pages.currentIndex()
+        self.video_page.opened = time.monotonic()
         self.pages.setCurrentWidget(self.video_page)
 
     def close_video(self):
         if self.video_page.screen.isFullScreen():
             self.video_page.toggle_full()
-        self.go(min(self.video_from, 2))
+        self.go(min(self.video_from, HOME))
 
-    def play_online(self, r, video=False):
+    def play_online(self, r, video=False, results=None):
         if self.online and self.online.url == r["url"] and self.online.video == video:
             if video:
                 self.open_video()
@@ -1424,8 +1451,9 @@ class MainWindow(QMainWindow):
             return
         if video:
             self.open_video()
-        self.queue = [OnlineSong(x, video) for x in self.results]
-        self.qidx = next((i for i, x in enumerate(self.results) if x is r), 0)
+        results = self.results if results is None else results
+        self.queue = [OnlineSong(x, video) for x in results]
+        self.qidx = next((i for i, x in enumerate(results) if x is r), 0)
         self.on_fails = 0
         self.play_current()
 
@@ -1516,6 +1544,7 @@ class MainWindow(QMainWindow):
 
     def paint_online(self):
         self.b_dl.setVisible(self.online is not None)
+        self.home.list.viewport().update()
         url = self.online.url if self.online else None
         for b, u in self.on_btns:
             b.setText("▶ Oír" if u != url or self.online.video else "Cargando..." if self.on_loading
@@ -1583,6 +1612,7 @@ class MainWindow(QMainWindow):
                                                       QMediaPlayer.MediaStatus.BufferedMedia):
             self.on_loading = False
             self.on_fails = 0
+            self.home.note(self.online.url)
             if self.online.video:
                 self.video_page.title.setText(self.online.title)
                 self.video_page.show_quality(self.online)
@@ -1751,6 +1781,7 @@ class MainWindow(QMainWindow):
         QApplication.quit()
 
     def closeEvent(self, e):
+        self.home.close_pools()
         self.player.stop()
         self.worker.stop()
         self.worker.wait(2000)

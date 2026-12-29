@@ -36,6 +36,7 @@ QListWidget::item {{ border: none; }}
 QScrollBar:vertical {{ background: transparent; width: 10px; }}
 QScrollBar::handle:vertical {{ background: #3a3a42; border-radius: 5px; min-height: 30px; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
 QSlider::groove:horizontal {{ height: 4px; background: #3a3a42; border-radius: 2px; }}
 QSlider::sub-page:horizontal {{ background: {GOLD}; border-radius: 2px; }}
 QSlider::handle:horizontal {{ background: {GOLD}; width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; }}

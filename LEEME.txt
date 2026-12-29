@@ -33,6 +33,11 @@ PARA ACTUALIZAR EN EL FUTURO
   Cambias archivos en el repo, luego repites el PASO 4 con un numero mayor (1.0.1).
   Todas las PC que tengan la app se actualizan solas al abrirla.
 
+NUEVO EN LA 1.3.0: INICIO
+  Abre con videos y categorias (Para ti, Banda, Cristiana, Ninos y mas), como en el celular.
+  Clic en un video para verlo; ahi mismo lo oyes o lo descargas. Baja y salen mas.
+  "Para ti" se arma con lo que oyes en esa compu; no pide cuenta.
+
 NUEVO EN LA 1.2.0: OIR SIN DESCARGAR
   En los resultados toca "Oir". Al terminar sigue sola con la de abajo.
   Necesita internet mientras suena y no guarda nada.
