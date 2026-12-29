@@ -3,15 +3,17 @@ import random
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import urllib.request
 from pathlib import Path
 import queue as _queue
 
-from PySide6.QtCore import (Qt, QSize, QUrl, QThread, QThreadPool, QRunnable, QObject, Signal, QTimer, QRect, QPoint)
-from PySide6.QtGui import (QPixmap, QIcon, QPainter, QPainterPath, QColor, QFont, QFontMetrics, QShortcut,
+from PySide6.QtCore import (Qt, QSize, QUrl, QThread, QThreadPool, QRunnable, QObject, Signal, QTimer, QRect, QPoint, QEvent)
+from PySide6.QtGui import (QCursor, QPen, QPixmap, QIcon, QPainter, QPainterPath, QColor, QFont, QFontMetrics, QShortcut,
                            QKeySequence, QActionGroup, QGuiApplication)
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QMediaDevices
+from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
                                QPushButton, QListWidget, QListWidgetItem, QStackedWidget, QToolButton, QSlider,
                                QMenu, QStyledItemDelegate, QStyle, QDialog, QComboBox, QProgressBar,
@@ -201,6 +203,250 @@ class ClickSlider(QSlider):
 
 
 # ---------------------------------------------------------------- descargas
+
+class OnlineSong:
+    """Resultado de la busqueda que se oye sin bajarlo. En la cola hace de cancion."""
+    path = None
+
+    def __init__(self, r, video=False):
+        self.video = video
+        self.title = r["title"]
+        self.url = r["url"]
+        self.thumb = r.get("thumb")
+
+
+def down_icon(color="#d4af37", s=40):
+    """Flechita de descarga dibujada (el emoji sale distinto en cada Windows)."""
+    pm = QPixmap(s, s)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(QPen(QColor(color), s * 0.11, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+    m = s // 2
+    p.drawLine(m, int(s * .14), m, int(s * .62))
+    p.drawLine(m, int(s * .62), int(s * .29), int(s * .41))
+    p.drawLine(m, int(s * .62), int(s * .71), int(s * .41))
+    p.drawLine(int(s * .18), int(s * .86), int(s * .82), int(s * .86))
+    p.end()
+    return QIcon(pm)
+
+
+class FullBar(QWidget):
+    """Controles de la pantalla completa: salen al mover el mouse y se esconden solos."""
+
+    def __init__(self, page):
+        super().__init__(page, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.setObjectName("player")
+        self.page = page
+        win = self.win = page.win
+        h = QHBoxLayout(self)
+        h.setContentsMargins(16, 8, 16, 8)
+        self.play = QPushButton("▶")
+        self.play.setObjectName("play")
+        self.play.clicked.connect(win.toggle_play)
+        ant = QPushButton("⏮")
+        sig = QPushButton("⏭")
+        for b, f in ((ant, win.prev_song), (sig, win.next_song)):
+            b.setObjectName("icon")
+            b.clicked.connect(f)
+        self.time = QLabel("0:00 / 0:00")
+        self.time.setStyleSheet("font-weight:700;")
+        self.seek = ClickSlider(Qt.Orientation.Horizontal)
+        self.seek.sliderMoved.connect(win.player.setPosition)
+        self.dl = QPushButton("Descargar")
+        self.dl.setObjectName("outline")
+        self.dl.setIcon(down_icon())
+        self.dl.clicked.connect(lambda: win.pick_download(self.dl))
+        salir = QPushButton("⛶ Salir")
+        salir.setObjectName("outline")
+        salir.clicked.connect(page.toggle_full)
+        for w in (ant, self.play, sig, self.time):
+            h.addWidget(w)
+        h.addWidget(self.seek, 1)
+        h.addWidget(self.dl)
+        h.addWidget(salir)
+        self.last = None
+        self.moved = 0.0
+        self.tick = QTimer(self)
+        self.tick.setInterval(150)
+        self.tick.timeout.connect(self.refresh)
+
+    def start(self):
+        self.last = None
+        self.tick.start()
+        self.refresh()
+
+    def stop(self):
+        self.tick.stop()
+        self.hide()
+        self.page.screen.unsetCursor()
+
+    def refresh(self):
+        s = self.page.screen
+        if not s.isFullScreen():
+            self.stop()
+            return
+        pos = QCursor.pos()
+        if pos != self.last:
+            self.last = pos
+            self.moved = time.monotonic()
+        ver = (time.monotonic() - self.moved < 2.5 or not self.win.is_playing or self.seek.isSliderDown()
+               or QApplication.activePopupWidget() is not None or (self.isVisible() and self.geometry().contains(pos)))
+        # si te cambiaste a otro programa no se queda estorbando encima
+        if QApplication.applicationState() != Qt.ApplicationState.ApplicationActive:
+            ver = False
+        if ver:
+            p = self.win.player
+            if not self.seek.isSliderDown():
+                self.seek.setRange(0, p.duration())
+                self.seek.setValue(p.position())
+            self.time.setText("Cargando..." if self.win.on_loading else f"{fmt_time(p.position() / 1000)} / {fmt_time(p.duration() / 1000)}")
+            self.play.setText("❚❚" if self.win.is_playing else "▶")
+            if not self.isVisible():
+                g = s.screen().geometry()
+                alto = self.sizeHint().height()
+                self.setGeometry(g.x() + 24, g.bottom() - alto - 24, g.width() - 48, alto)
+                self.show()
+                self.raise_()
+                s.unsetCursor()
+        elif self.isVisible():
+            self.hide()
+            s.setCursor(Qt.CursorShape.BlankCursor)
+
+
+class VideoPage(QWidget):
+    """Pantalla para ver el video. Un clic o espacio: pausa; doble clic o F: pantalla completa; Esc: regresar."""
+
+    def __init__(self, win):
+        super().__init__()
+        self.win = win
+        self.full = None
+        self.v = QVBoxLayout(self)
+        self.v.setContentsMargins(12, 6, 12, 6)
+        top = QHBoxLayout()
+        b = QPushButton("← Regresar")
+        b.setObjectName("outline")
+        b.setToolTip("El audio sigue sonando")
+        b.clicked.connect(win.close_video)
+        self.title = QLabel("")
+        self.title.setStyleSheet("font-weight:800;font-size:15px;")
+        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.speed = QPushButton("1x")
+        self.speed.setObjectName("outline")
+        self.speed.setToolTip("Velocidad")
+        self.speed.clicked.connect(self.pick_speed)
+        self.quality = QPushButton("720p")
+        self.quality.setObjectName("outline")
+        self.quality.setToolTip("Calidad del video")
+        self.quality.clicked.connect(self.pick_quality)
+        f = QPushButton("⛶ Pantalla completa")
+        f.setObjectName("outline")
+        f.clicked.connect(self.toggle_full)
+        top.addWidget(b)
+        top.addWidget(self.title, 1)
+        top.addWidget(self.speed)
+        top.addWidget(self.quality)
+        top.addWidget(f)
+        self.v.addLayout(top)
+        self.screen = QVideoWidget()
+        self.screen.setStyleSheet("background:black;")
+        self.screen.installEventFilter(self)
+        self.v.addWidget(self.screen, 1)
+        self.bar = FullBar(self)
+        # Un clic pausa y dos llenan la pantalla: se espera tantito para saber cual fue
+        self.click = QTimer(self)
+        self.click.setSingleShot(True)
+        self.click.setInterval(250)
+        self.click.timeout.connect(self.one_click)
+        self.clicked_pause = False
+        self.double = False
+
+    def pick_quality(self):
+        s = self.win.online
+        hay = engine.video_qualities(s.url) if s else []
+        m = QMenu(self)
+        if not hay:
+            m.addAction("Este video trae una sola calidad" if s and not self.win.on_loading else "Espera a que cargue").setEnabled(False)
+        for n in hay:
+            a = m.addAction({1080: "1080p · Full HD", 720: "720p · HD", 360: "360p · gasta poco internet"}.get(n, f"{n}p"))
+            a.setCheckable(True)
+            a.setChecked(self.quality.text() == f"{n}p")
+            a.triggered.connect(lambda _=False, n=n: self.set_quality(n))
+        m.exec(self.quality.mapToGlobal(QPoint(0, self.quality.height())))
+
+    def set_quality(self, n):
+        self.win.settings["watch_quality"] = n
+        s = self.win.online
+        if s and s.video:
+            self.win.start_online(s, pos=max(self.win.player.position(), self.win.on_retry_pos))   # sigue en el mismo segundo
+
+    def show_quality(self, s):
+        hay = [n for n in engine.video_qualities(s.url) if n <= self.win.settings["watch_quality"]]
+        todas = engine.video_qualities(s.url)
+        self.quality.setText(f"{hay[0] if hay else todas[-1]}p" if todas else "Calidad")
+
+    def pick_speed(self):
+        m = QMenu(self)
+        for v in (0.5, 0.75, 1, 1.25, 1.5, 1.75, 2):
+            a = m.addAction("Normal" if v == 1 else f"{v}x")
+            a.setCheckable(True)
+            a.setChecked(self.win.player.playbackRate() == v)
+            a.triggered.connect(lambda _=False, v=v: self.set_speed(v))
+        m.exec(self.speed.mapToGlobal(QPoint(0, self.speed.height())))
+
+    def set_speed(self, v):
+        self.win.player.setPlaybackRate(v)
+        self.speed.setText(f"{v}x")
+
+    def one_click(self):
+        self.clicked_pause = True
+        self.win.toggle_play()
+
+    def toggle_full(self):
+        full = not self.screen.isFullScreen()
+        self.screen.setFullScreen(full)
+        if full:
+            self.screen.activateWindow()
+            self.screen.setFocus()
+            self.bar.start()
+        else:
+            self.bar.stop()
+
+    def jump(self, ms):
+        p = self.win.player
+        if not self.win.on_loading and p.duration() > 0:
+            p.setPosition(max(0, min(p.position() + ms, p.duration() - 1000)))
+
+    def eventFilter(self, o, e):
+        if e.type() == QEvent.Type.MouseButtonPress and e.button() == Qt.MouseButton.LeftButton:
+            self.clicked_pause = self.double = False
+        if e.type() == QEvent.Type.MouseButtonRelease and e.button() == Qt.MouseButton.LeftButton:
+            if not self.double and not self.win.on_loading:
+                self.click.start()
+            return True
+        if e.type() == QEvent.Type.MouseButtonDblClick and e.button() == Qt.MouseButton.LeftButton:
+            self.double = True
+            self.click.stop()
+            if self.clicked_pause:   # fue doble clic lento: se deshace la pausa del primero
+                self.clicked_pause = False
+                self.win.toggle_play()
+            self.toggle_full()
+            return True
+        if e.type() == QEvent.Type.KeyPress:
+            if e.key() == Qt.Key.Key_Escape and self.screen.isFullScreen() or e.key() == Qt.Key.Key_F:
+                self.toggle_full()
+                return True
+            if e.key() == Qt.Key.Key_Space and self.screen.isFullScreen():
+                self.win.toggle_play()
+                return True
+            if e.key() in (Qt.Key.Key_Left, Qt.Key.Key_Right):
+                self.jump(10000 if e.key() == Qt.Key.Key_Right else -10000)
+                return True
+        return super().eventFilter(o, e)
+
 
 class DownloadWorker(QThread):
     progress = Signal(int, int, str)
@@ -454,6 +700,12 @@ class MainWindow(QMainWindow):
         self.queue = []
         self.qidx = -1
         self.current_path = None
+        self.online = None      # lo que se esta oyendo sin bajar
+        self.on_loading = False
+        self.on_set = False    # el reproductor ya tiene la liga (y no la cancion anterior)
+        self.on_fails = 0
+        self.on_retry_pos = self.on_from = self.last_pos = 0
+        self.on_btns = []
         self.is_playing = False
         self.shuffle = False
         self.filter_mode = "all"   # all | favs | playlist:<n>
@@ -481,6 +733,7 @@ class MainWindow(QMainWindow):
         self.player.playbackStateChanged.connect(self.on_state)
         self.player.mediaStatusChanged.connect(self.on_status)
         self.player.errorOccurred.connect(lambda e, s: log_error(f"Reproductor: {e} {s}"))
+        self.player.errorOccurred.connect(self.on_online_error)
 
         self.worker = DownloadWorker(self.settings)
         self.worker.progress.connect(self.on_dl_progress)
@@ -489,9 +742,12 @@ class MainWindow(QMainWindow):
         self.worker.start()
 
         self.build_ui()
+        self.player.setVideoOutput(self.video_page.screen)
         self.reload_library()
         QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self.toggle_play,
                   context=Qt.ShortcutContext.WindowShortcut)
+        for k in (Qt.Key.Key_MediaTogglePlayPause, Qt.Key.Key_MediaPlay, Qt.Key.Key_MediaPause, Qt.Key.Key_Pause):
+            QShortcut(QKeySequence(k), self, activated=self.toggle_play, context=Qt.ShortcutContext.ApplicationShortcut)
         QTimer.singleShot(4000, lambda: self.check_update(False))
 
     # ------------------------------------------------ construccion UI
@@ -541,6 +797,9 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.build_search_page())
         self.pages.addWidget(self.build_downloads_page())
         self.pages.addWidget(self.build_library_page())
+        self.video_page = VideoPage(self)
+        self.pages.addWidget(self.video_page)
+        self.video_from = 0
 
         # reproductor
         pw = QWidget()
@@ -562,6 +821,14 @@ class MainWindow(QMainWindow):
         info.addWidget(self.p_title)
         info.addWidget(self.p_time)
         pl.addLayout(info, 4)
+        # descargar lo que estas oyendo o viendo sin regresar a la busqueda
+        self.b_dl = QPushButton("Descargar")
+        self.b_dl.setObjectName("outline")
+        self.b_dl.setIcon(down_icon())
+        self.b_dl.setToolTip("Descargar esta canción o su video")
+        self.b_dl.clicked.connect(lambda: self.pick_download(self.b_dl))
+        self.b_dl.setVisible(False)
+        pl.addWidget(self.b_dl)
         self.seek = ClickSlider(Qt.Orientation.Horizontal)
         self.seek.setRange(0, 0)
         self.seek.sliderMoved.connect(self.player.setPosition)
@@ -615,6 +882,8 @@ class MainWindow(QMainWindow):
         self.go(2)
 
     def go(self, i):
+        if self.player.playbackRate() != 1:
+            self.video_page.set_speed(1)   # la velocidad es solo para el video
         self.pages.setCurrentIndex(i)
         self.nav_btns[i].setChecked(True)
 
@@ -674,6 +943,7 @@ class MainWindow(QMainWindow):
     def on_results(self, results):
         self.results = results
         self.res_list.clear()
+        self.on_btns = []
         if not results:
             self.status.setText("No encontré nada. Prueba con otras palabras.")
             return
@@ -700,6 +970,17 @@ class MainWindow(QMainWindow):
             col.addWidget(tt)
             col.addWidget(sb)
             hl.addLayout(col, 1)
+            bo = QPushButton("▶ Oír")
+            bo.setObjectName("outline")
+            bo.setToolTip("Oírla sin descargarla")
+            bo.clicked.connect(lambda _=False, rr=r: self.play_online(rr))
+            hl.addWidget(bo)
+            self.on_btns.append((bo, r["url"]))
+            bv = QPushButton("👁 Ver")
+            bv.setObjectName("outline")
+            bv.setToolTip("Ver el video sin descargarlo")
+            bv.clicked.connect(lambda _=False, rr=r: self.play_online(rr, True))
+            hl.addWidget(bv)
             for txt, kind in (("🎵 Música", "audio"), ("🎬 Video", "video")):
                 bd = QPushButton(txt)
                 bd.setObjectName("outline")
@@ -758,6 +1039,23 @@ class MainWindow(QMainWindow):
         if d:
             self.settings["video_dir"] = d
             self.refresh_folder_label()
+
+    def pick_download(self, btn):
+        s = self.online
+        if s is None:
+            return
+        m = QMenu(btn)
+        r = {"title": s.title, "url": s.url, "thumb": s.thumb}
+        for texto, kind in (("🎵  Música (MP3)", "audio"), ("🎬  Video", "video")):
+            m.addAction(texto).triggered.connect(lambda _=False, k=kind: self.download_playing(r, k))
+        alto = m.sizeHint().height()
+        m.exec(btn.mapToGlobal(QPoint(0, -alto - 4)))
+
+    def download_playing(self, r, kind):
+        self.start_download(r, None, kind)
+        for b in (self.b_dl, self.video_page.bar.dl):
+            b.setText("✔ Bajando")
+            QTimer.singleShot(3000, lambda b=b: b.setText("Descargar"))
 
     def start_download(self, r, btn=None, kind="audio"):
         did = self.dl_next
@@ -1094,13 +1392,139 @@ class MainWindow(QMainWindow):
             return
         s = self.queue[self.qidx]
         self.current_path = s.path
+        if s.path is None:
+            self.start_online(s)
+            return
+        self.online = None
+        self.on_loading = False
+        self.paint_online()
         self.player.setSource(QUrl.fromLocalFile(str(s.path)))
         self.player.play()
         self.p_title.setText(s.title)
         self.p_cover.setPixmap(cover_pix(s.path, 52))
         self.lst.viewport().update()
 
+    # -- oir sin descargar
+    def open_video(self):
+        if self.pages.currentWidget() is not self.video_page:
+            self.video_from = self.pages.currentIndex()
+        self.pages.setCurrentWidget(self.video_page)
+
+    def close_video(self):
+        if self.video_page.screen.isFullScreen():
+            self.video_page.toggle_full()
+        self.go(min(self.video_from, 2))
+
+    def play_online(self, r, video=False):
+        if self.online and self.online.url == r["url"] and self.online.video == video:
+            if video:
+                self.open_video()
+            else:
+                self.toggle_play()
+            return
+        if video:
+            self.open_video()
+        self.queue = [OnlineSong(x, video) for x in self.results]
+        self.qidx = next((i for i, x in enumerate(self.results) if x is r), 0)
+        self.on_fails = 0
+        self.play_current()
+
+    def start_online(self, s, fresh=False, pos=0):
+        self.online = s
+        self.on_loading = True
+        self.on_set = False
+        self.on_retry_pos = self.on_from = self.last_pos = pos
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self.p_title.setText(s.title)
+        self.p_time.setText("Cargando...")
+        if s.video:
+            self.video_page.title.setText("Cargando · " + s.title)
+        if not fresh:
+            self.p_cover.setPixmap(placeholder(52))
+            if s.thumb:
+                run_bg(lambda: urllib.request.urlopen(
+                    urllib.request.Request(s.thumb, headers={"User-Agent": "Mozilla/5.0"}), timeout=15).read(),
+                    lambda data: self.online is s and self.p_cover.setPixmap(square_pix(data, 52) or placeholder(52)))
+        alto = self.settings["watch_quality"]
+        run_bg(lambda: engine.video_url(s.url, fresh, alto) if s.video else engine.stream_url(s.url, fresh),
+               lambda u: self.on_online_ready(s, u), lambda m: self.on_online_fail(s, m))
+        self.lst.viewport().update()
+        self.paint_online()
+
+    def on_online_ready(self, s, liga):
+        if self.online is not s or not self.on_loading:
+            return   # ya pico otra o la paro mientras cargaba
+        self.on_set = True
+        self.player.setSource(QUrl(liga))
+        self.player.play()
+
+    def on_online_fail(self, s, msg):
+        if self.online is not s:
+            return
+        self.on_loading = False
+        self.on_fails += 1
+        low = msg.lower()
+        sin_red = any(k in low for k in engine._RED) or "timed out" in low
+        if not sin_red and self.on_fails < 3 and len(self.queue) > 1:
+            self.status.setText("Esa no se pudo oír, va la que sigue.")
+            self.next_song()
+            return
+        self.on_fails = 0
+        self.stop_online()
+        self.status.setText("No pude oírla. Revisa tu internet." if sin_red else "No se pudo oír. Intenta con otra.")
+
+    def on_online_error(self, *_):
+        """La liga caduco o se corto el internet: se pide otra una sola vez y sigue donde iba."""
+        s = self.online
+        if s is None or self.player.source().isEmpty():
+            return
+        pos = max(self.player.position(), self.last_pos, self.on_retry_pos)
+        if pos > self.on_from + 10000:
+            s.retried = False   # si avanzo, el corte es nuevo: vale la pena otro intento
+        if getattr(s, "retried", False):
+            QTimer.singleShot(0, lambda: self.on_online_fail(s, "sin audio"))
+            return
+        s.retried = True
+        QTimer.singleShot(0, lambda: self.online is s and self.start_online(s, True, pos))
+
+    def keep_going(self):
+        """Como YouTube: cuando ya casi se acaba la lista se le agrega musica parecida."""
+        q, s = self.queue, self.online
+        if len(q) - 1 - self.qidx > 2 or len(q) > 400 or getattr(self, "on_more", None) is q:
+            return
+        self.on_more = q
+
+        def llegaron(mas):
+            self.on_more = None
+            if self.queue is q:   # si ya puso otra cosa, no se le mete nada
+                ya = {getattr(x, "url", None) for x in q}
+                q.extend(OnlineSong(x, s.video) for x in mas if x["url"] not in ya)
+        run_bg(lambda: engine.similar(s.url), llegaron, lambda m: setattr(self, "on_more", None))
+
+    def stop_online(self):
+        self.online = None
+        self.on_loading = False
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self.p_title.setText("Elige una canción")
+        self.p_time.setText("0:00 / 0:00")
+        self.p_cover.setPixmap(placeholder(52))
+        self.queue = []
+        self.qidx = -1
+        self.paint_online()
+
+    def paint_online(self):
+        self.b_dl.setVisible(self.online is not None)
+        url = self.online.url if self.online else None
+        for b, u in self.on_btns:
+            b.setText("▶ Oír" if u != url or self.online.video else "Cargando..." if self.on_loading
+                      else "❚❚ Pausa" if self.is_playing else "▶ Seguir")
+
     def toggle_play(self):
+        if self.online and self.on_loading:
+            self.stop_online()   # se arrepintio mientras cargaba
+            return
         if self.player.source().isEmpty():
             if self.view:
                 self.queue = list(self.view)
@@ -1138,6 +1562,9 @@ class MainWindow(QMainWindow):
         self.settings["volume"] = v
 
     def on_pos(self, ms):
+        if self.on_loading:
+            return
+        self.last_pos = ms
         if not self.seek.isSliderDown():
             self.seek.setValue(ms)
         self.p_time.setText(f"{fmt_time(ms / 1000)} / {fmt_time(self.player.duration() / 1000)}")
@@ -1148,9 +1575,31 @@ class MainWindow(QMainWindow):
     def on_state(self, st):
         self.is_playing = st == QMediaPlayer.PlaybackState.PlayingState
         self.b_play.setText("❚❚" if self.is_playing else "▶")
+        self.paint_online()
         self.lst.viewport().update()
 
     def on_status(self, st):
+        if self.online and self.on_loading and self.on_set and st in (QMediaPlayer.MediaStatus.LoadedMedia,
+                                                      QMediaPlayer.MediaStatus.BufferedMedia):
+            self.on_loading = False
+            self.on_fails = 0
+            if self.online.video:
+                self.video_page.title.setText(self.online.title)
+                self.video_page.show_quality(self.online)
+            if self.on_retry_pos:
+                self.player.setPosition(self.on_retry_pos)
+                self.on_retry_pos = 0
+            self.paint_online()
+            self.keep_going()
+            # deja lista la que sigue para que casi no haya silencio
+            sig = self.queue[(self.qidx + 1) % len(self.queue)] if self.queue else None
+            if sig is not None and sig.path is None and sig is not self.online and not self.shuffle:
+                alto = self.settings["watch_quality"]
+                run_bg(lambda: engine.video_url(sig.url, False, alto) if sig.video else engine.stream_url(sig.url))
+        if (st == QMediaPlayer.MediaStatus.EndOfMedia and self.online
+                and self.last_pos < self.player.duration() - 8000):
+            self.on_online_error()   # no se acabo: se corto el internet a media cancion
+            return
         if st == QMediaPlayer.MediaStatus.EndOfMedia:
             self.next_song()
 

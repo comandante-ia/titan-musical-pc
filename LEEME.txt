@@ -33,6 +33,14 @@ PARA ACTUALIZAR EN EL FUTURO
   Cambias archivos en el repo, luego repites el PASO 4 con un numero mayor (1.0.1).
   Todas las PC que tengan la app se actualizan solas al abrirla.
 
+NUEVO EN LA 1.2.0: OIR SIN DESCARGAR
+  En los resultados toca "Oir". Al terminar sigue sola con la de abajo.
+  Necesita internet mientras suena y no guarda nada.
+  Toca "Ver" para ver el video sin descargarlo (un clic: pausa; doble clic: pantalla completa).
+  Arriba del video escoges la calidad (hasta 1080p) y la velocidad.
+  Boton "Descargar" junto al reproductor: guarda la musica o el video que estas viendo.
+  Al acabarse la lista sigue sola con musica parecida.
+
 NUEVO EN LA 1.1.0: VIDEOS
   Busca por nombre o pega el link y toca "Video". Quedan en  Videos\Titan Musical.
   La calidad se cambia en el engrane > Calidad de video.

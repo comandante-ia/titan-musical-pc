@@ -176,6 +176,158 @@ def search(query: str, n: int = 15):
     return out
 
 
+_ligas = {}   # link de la cancion -> (audio directo, hora en que caduca)
+
+
+def stream_url(url: str, fresh=False) -> str:
+    """Audio directo para oirlo sin bajarlo. La liga se reutiliza mientras no caduque."""
+    hit = _ligas.get(url)
+    if hit and not fresh and hit[1] > time.time():
+        return hit[0]
+    y = ytdlp()
+    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
+            "logger": _Quiet(), "socket_timeout": 20,
+            "format": "bestaudio[ext=m4a][protocol=https]/bestaudio[protocol=https]/best[protocol=https]/bestaudio/best",
+            **_runtime_opts()}
+    info = None
+    if _is_youtube(url) and not fresh:
+        # forma rapida (no descifra nada); si YouTube la rechaza se va por la normal
+        rapido = {"youtube": {"player_client": ["visionos"], "player_skip": ["js"],
+                              "skip": ["hls", "dash", "translated_subs"]}}
+        try:
+            info = _extrae(y, {**opts, "extractor_args": rapido}, url, False)
+        except Exception as e:  # noqa
+            log_error(f"Oir rapido no pudo, voy por el normal: {e}")
+    if not info:
+        info = _con_reintento(lambda: _extrae(y, opts, url, False), lambda *_: None)
+    if info and info.get("entries"):
+        info = next((e for e in info["entries"] if e), None)
+    liga = (info or {}).get("url")
+    if not liga:
+        raise RuntimeError("La pagina no dio el audio")
+    m = re.search(r"[?&]expire=(\d+)", liga)
+    _ligas[url] = (liga, int(m.group(1)) - 300 if m else time.time() + 1800)
+    return liga
+
+
+_listas = {}      # numero -> lista de una sola calidad, para el reproductor
+_servidor = None
+
+
+def _servir(texto: str) -> str:
+    """El reproductor abre la lista desde esta misma PC (127.0.0.1); nadie de afuera la ve."""
+    global _servidor
+    import http.server
+    import secrets
+    import threading
+    if _servidor is None:
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                t = _listas.get(self.path)
+                self.send_response(200 if t else 404)
+                b = (t or "").encode()
+                self.send_header("Content-Type", "application/vnd.apple.mpegurl")
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+            def log_message(self, *a):
+                pass
+        _servidor = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=_servidor.serve_forever, daemon=True).start()
+    ruta = f"/{secrets.token_urlsafe(12)}.m3u8"
+    while len(_listas) > 30:
+        _listas.pop(next(iter(_listas)))
+    _listas[ruta] = texto
+    return f"http://127.0.0.1:{_servidor.server_port}{ruta}"
+
+
+_calidades = {}   # link del video -> ({720: imagen, 1080: imagen...}, sonido, hora en que caduca)
+
+
+def _nombre_calidad(f) -> int:
+    """Como la llama YouTube: un video de cine de 1920x804 tambien es 1080p."""
+    a, b = sorted((f["height"], f.get("width") or f["height"]))
+    alto = max(a, round(b * 9 / 16))
+    return min((144, 240, 360, 480, 720, 1080, 1440, 2160), key=lambda n: abs(n - alto))
+
+
+def _guarda_calidades(url, info) -> bool:
+    """Imagen y sonido vienen por separado, una imagen por cada calidad."""
+    hls = [f for f in info.get("formats") or [] if "m3u8" in (f.get("protocol") or "") and f.get("url")]
+    imagen = {_nombre_calidad(f): f for f in hls
+              if str(f.get("vcodec")).startswith("avc1") and f.get("acodec") == "none" and f.get("height")}
+    sonido = [f for f in hls if f.get("vcodec") in (None, "none") and f.get("acodec") != "none"]
+    if not imagen or not sonido:
+        return False
+    _calidades[url] = (imagen, sonido[-1], time.time() + 3 * 3600)
+    return True
+
+
+def video_qualities(url: str):
+    """Calidades que trae ese video, de mayor a menor. Vacio si todavia no se sabe."""
+    return sorted(_calidades[url][0], reverse=True) if url in _calidades else []
+
+
+def _lista_video(url, alto) -> str:
+    """El reproductor quiere una lista con una sola calidad y su sonido."""
+    imagen, a, _ = _calidades[url]
+    v = imagen[max([n for n in imagen if n <= alto] or [min(imagen)])]
+    return _servir('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="a",DEFAULT=YES,AUTOSELECT=YES,URI="%s"\n'
+                   '#EXT-X-STREAM-INF:BANDWIDTH=%d,CODECS="%s,mp4a.40.2",AUDIO="a"\n%s\n'
+                   % (a["url"], int((v.get("tbr") or 1500) * 1000), v["vcodec"], v["url"]))
+
+
+def video_url(url: str, fresh=False, alto=720) -> str:
+    """Video con sonido para verlo sin bajarlo."""
+    if not fresh and url in _calidades and _calidades[url][2] > time.time():
+        return _lista_video(url, alto)
+    clave = ("video", url)
+    hit = _ligas.get(clave)
+    if hit and not fresh and hit[1] > time.time():
+        return hit[0]
+    y = ytdlp()
+    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True,
+            "logger": _Quiet(), "socket_timeout": 20, "ignore_no_formats_error": False, **_runtime_opts()}
+    liga = None
+    if _is_youtube(url):
+        rapido = {"youtube": {"player_client": ["visionos"], "player_skip": ["js"], "skip": ["dash", "translated_subs"]}}
+        for extra in ({"extractor_args": rapido}, {}):
+            try:
+                info = _extrae(y, {**opts, **extra}, url, False)
+                if _guarda_calidades(url, info):
+                    return _lista_video(url, alto)
+            except Exception as e:  # noqa
+                log_error(f"Ver sin bajar: {e}")
+                if not extra:
+                    raise
+    if not liga:
+        # otras paginas (o si YouTube no dio la lista): un archivo que ya trae imagen y sonido
+        info = _con_reintento(lambda: _extrae(y, {**opts, "format": "best[height<=720][vcodec!=none][acodec!=none]/best[vcodec!=none][acodec!=none]"},
+                                              url, False), lambda *_: None)
+        if info and info.get("entries"):
+            info = next((e for e in info["entries"] if e), None)
+        liga = (info or {}).get("url")
+    if not liga:
+        raise RuntimeError("La pagina no dio el video")
+    _ligas[clave] = (liga, time.time() + 3 * 3600)
+    return liga
+
+
+def similar(url: str, n: int = 25):
+    """Musica parecida (la "radio" de YouTube), para que siga sola. Vacio si no es de YouTube."""
+    m = re.search(r"(?:v=|youtu\.be/|shorts/)([A-Za-z0-9_-]{11})", url)
+    if not m or not _is_youtube(url):
+        return []
+    y = ytdlp()
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
+            "logger": _Quiet(), "socket_timeout": 20, "playlist_items": f"2:{n + 1}"}
+    info = _extrae(y, opts, f"https://www.youtube.com/watch?v={m.group(1)}&list=RD{m.group(1)}", False)
+    return [{"title": e.get("title") or "Sin titulo", "channel": e.get("channel") or "", "duration": e["duration"],
+             "url": f"https://www.youtube.com/watch?v={e['id']}", "thumb": _thumb_for(e)}
+            for e in info.get("entries") or [] if e and e.get("duration") and e["duration"] <= 900]
+
+
 class Cancelled(Exception):
     pass
 
