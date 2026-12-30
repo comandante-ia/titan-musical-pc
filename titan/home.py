@@ -8,7 +8,7 @@ import random
 import re
 import time
 import urllib.request
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
 from PySide6.QtCore import Qt, QEvent, QPoint, QRect, QSize, QThreadPool, QTimer, Signal
@@ -42,9 +42,12 @@ MAX_VIDEOS = 500
 MAX_IMAGES = 180        # las miniaturas que se guardan en memoria; las demas se vuelven a pedir
 MAX_TASTES = 40
 LONG = 15 * 60            # las mezclas de horas van al final
-FRESH_FOR = 6 * 3600
+FRESH_FOR = 15 * 60       # cada que entras hay cosas nuevas, sin pedirlas a cada rato
+ENOUGH = 10               # con estos nuevos ya no hace falta repetir
+MAX_SHOWN = 800
 CACHE = APPDATA / "inicio"
 TASTES = APPDATA / "gustos.json"
+SHOWN = APPDATA / "mostrados.json"
 
 
 # ---------------------------------------------------------------- tus gustos y lo guardado
@@ -119,13 +122,52 @@ def _all(fn, items):
         return [r for r in ex.map(one, items) if r]
 
 
-def _genre(query, have):
-    first = len(have) + 1
-    r = engine.section(query.format(y=time.localtime().tm_year), first, first + BATCH - 1)
+_reached = {}      # hasta que resultado va cada busqueda
+
+
+def _no_repeat(r, shown):
+    """Primero lo que no te ha salido. Lo repetido solo si no alcanza."""
+    new = [x for x in r if video_id(x["url"]) not in shown]
+    return new + [x for x in r if video_id(x["url"]) in shown][:max(0, ENOUGH - len(new))]
+
+
+def _genre(query, have, shown):
+    """La busqueda es la misma cada vez: se va mas abajo hasta juntar cosas que no te han salido."""
+    q = query.format(y=time.localtime().tm_year)
+    first = _reached.get(q, len(have)) + 1 if have else 1
+    seen, r = {x["url"] for x in have}, []
+    for _ in range(3):
+        if sum(video_id(x["url"]) not in shown for x in r) >= ENOUGH:
+            break
+        last = first + (BATCH if have else 2 * BATCH) - 1
+        try:
+            got = engine.section(q, first, last)
+        except Exception:
+            if not r:
+                raise
+            break
+        if not got:
+            break
+        for x in got:
+            if x["url"] not in seen:
+                seen.add(x["url"])
+                r.append(x)
+        _reached[q] = last
+        first = last + 1
+    r = _no_repeat(r, shown)
     return [x for x in r if x["duration"] <= LONG] + [x for x in r if x["duration"] > LONG]
 
 
-def _for_you(have, titles):
+def _whats_new(channels):
+    """Lo nuevo de uno de los canales que mas te salen en el historial."""
+    n = Counter(c for c in (re.sub(r"[^\w ]+", " ", c or "").strip() for c in channels) if c)
+    if not n:
+        return []
+    c = random.choice(n.most_common(5))[0]
+    return [x for x in engine.section(f"{c} estreno {time.localtime().tm_year}", 1, 20) if x["duration"] <= LONG]
+
+
+def _for_you(have, titles, shown, channels):
     if have:   # seguir bajando: mas de lo que va saliendo
         seeds = [video_id(x["url"]) for x in have[::-3][:2]]
     else:
@@ -140,16 +182,23 @@ def _for_you(have, titles):
         rest = g[1:]
         random.shuffle(rest)
         seeds = g[:1] + rest[:2]
-    r = _mix(_all(lambda v: engine.similar(f"https://www.youtube.com/watch?v={v}", 24 if len(seeds) == 1 else 13), seeds))
-    return r if r or have else _genre(SECTIONS[1][1], have)
+    jobs = [lambda v=v: engine.similar(f"https://www.youtube.com/watch?v={v}", 24) for v in seeds]
+    if not have:
+        jobs.append(lambda: _whats_new(channels))
+    r = _no_repeat(_unique(_mix(_all(lambda f: f(), jobs))), shown)
+    return r if r or have else _genre(SECTIONS[1][1], have, shown)
 
 
-def fetch(i, have, titles):
+def _unique(r):
+    return list({x["url"]: x for x in r}.values())
+
+
+def fetch(i, have, titles, shown=frozenset(), channels=()):
     """Regresa solo lo nuevo. have = lo que ya se ve (vacio si es desde cero)."""
     if i >= KIDS:
-        r = [x for x in _genre(kids.SECTIONS[i - KIDS][1], have) if kids.fit(x)]
+        r = [x for x in _genre(kids.SECTIONS[i - KIDS][1], have, shown) if kids.fit(x)]
     else:
-        r = _for_you(have, titles) if i == 0 else _genre(SECTIONS[i][1], have)
+        r = _for_you(have, titles, shown, channels) if i == 0 else _genre(SECTIONS[i][1], have, shown)
     seen = {x["url"] for x in have}
     new = []
     for x in r:
@@ -441,6 +490,14 @@ class HomePage(QWidget):
         self.ended = False
         self.retry_at = 0        # si se corto el internet, no insiste a cada rato
         self.started = False
+        self.asked = False       # tocaste Inicio: quieres cosas nuevas ya
+        self.tried = 0
+        self.waiting = None      # llegaron nuevos mientras ibas mas abajo: no se te mueve nada
+        self.shown = OrderedDict.fromkeys(x for x in _read(SHOWN, []) if isinstance(x, str))
+        self.save_shown = QTimer(self)
+        self.save_shown.setSingleShot(True)
+        self.save_shown.setInterval(4000)
+        self.save_shown.timeout.connect(self.keep_shown)
         self.videos = []
         self.images = OrderedDict()   # link -> miniatura | None (viene en camino) | False (fallo)
         self.net = QThreadPool(self)
@@ -487,6 +544,17 @@ class HomePage(QWidget):
         self.empty.setStyleSheet("background:transparent;color:#9a9a9a;font-size:16px;")
         self.empty.clicked.connect(lambda: self.fetch(False))
 
+        self.pill = QPushButton("↑  Videos nuevos", self.list)
+        self.pill.setStyleSheet("background:#d4af37;color:#0b0b0b;font-weight:800;font-size:14px;border-radius:18px;padding:9px 18px;")
+        self.pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.pill.clicked.connect(self.put_new)
+        self.pill.hide()
+        # si dejas Titan abierto, al rato tambien hay cosas nuevas
+        self.clock = QTimer(self)
+        self.clock.setInterval(60_000)
+        self.clock.timeout.connect(self.look_for_new)
+        self.clock.start()
+
         # si dejas el mouse sobre un video se va preparando, para que abra mas rapido
         self.hover = QTimer(self)
         self.hover.setSingleShot(True)
@@ -518,7 +586,33 @@ class HomePage(QWidget):
             if self.section != HISTORY and (not self.videos or age(self.section) > FRESH_FOR):
                 self.fetch(False)
 
+    def look_for_new(self):
+        if (self.started and self.isVisible() and self.window().isActiveWindow() and self.section != HISTORY and self.waiting is None
+                and age(self.section) > FRESH_FOR and time.monotonic() - self.tried > 60):
+            self.fetch(False)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        QTimer.singleShot(0, self.look_for_new)
+
+    def put_new(self):
+        if self.waiting is not None:
+            self.ended = False
+            self.show_videos(self.waiting)
+
+    def place_pill(self):
+        self.pill.setVisible(self.waiting is not None)
+        self.pill.adjustSize()
+        self.pill.move((self.list.viewport().width() - self.pill.width()) // 2, 12)
+        self.pill.raise_()
+
+    def keep_shown(self):
+        while len(self.shown) > MAX_SHOWN:
+            self.shown.popitem(last=False)
+        _write(SHOWN, list(self.shown))
+
     def open(self, i):
+        self.asked = False
         if i == HISTORY:
             self.section = i
             self.ticket += 1
@@ -544,22 +638,29 @@ class HomePage(QWidget):
             self.open(HISTORY)
             return
         self.list.scrollToTop()
+        if self.waiting is not None:
+            self.put_new()
+            return
+        self.asked = True
         self.fetch(False)
 
     def fetch(self, more):
         if self.section == HISTORY or self.fetching or (more and (self.ended or not self.videos or len(self.videos) >= MAX_VIDEOS or time.monotonic() < self.retry_at)):
             return
         self.fetching = True
+        if not more:
+            self.tried = time.monotonic()
         self.ticket += 1
         t, i, have = self.ticket, self.section, list(self.videos) if more else []
         songs = sorted(self.win.songs, key=lambda s: (not self.win.store.is_fav(s.name), -s.mtime))
         titles = [f"{s.title} {s.artist}" for s in songs[:3]]
+        shown, channels = set(self.shown), [r["channel"] for r in self.win.history.rows()]
         self.paint_state(None)
 
         def failed(m):
             log_error(f"Inicio: {m}")
             self.arrived(t, more, None)
-        run_bg(lambda: fetch(i, have, titles), lambda r: self.arrived(t, more, r), failed, self.net)
+        run_bg(lambda: fetch(i, have, titles, shown, channels), lambda r: self.arrived(t, more, r), failed, self.net)
 
     def arrived(self, t, more, new):
         if t != self.ticket:
@@ -567,6 +668,9 @@ class HomePage(QWidget):
         self.fetching = False
         if new and more:
             self.add(new)
+        elif new and not self.asked and self.videos and self.list.verticalScrollBar().value() > 0:
+            self.waiting = new
+            self.place_pill()
         elif new:
             self.ended = False
             self.show_videos(new)
@@ -574,11 +678,15 @@ class HomePage(QWidget):
             self.retry_at = time.monotonic() + 5    # se corto: al seguir bajando vuelve a intentar
         elif more:
             self.ended = True
+        if not more:
+            self.asked = False
         self.paint_state("No pude traer los videos.\nRevisa tu internet y toca aquí." if new is None
                          else "No encontré videos.\nToca aquí para intentar otra vez.")
 
     def show_videos(self, videos):
         self.videos = []
+        self.waiting = None
+        self.pill.hide()
         self.list.clear()
         for u in [u for u, pm in self.images.items() if pm is False]:
             del self.images[u]   # las miniaturas que fallaron se vuelven a pedir
@@ -604,6 +712,7 @@ class HomePage(QWidget):
     def resizeEvent(self, e):
         super().resizeEvent(e)
         QTimer.singleShot(0, self.center_empty)
+        QTimer.singleShot(0, self.place_pill)
 
     def on_scroll(self, y):
         if y > 0 and y >= self.list.verticalScrollBar().maximum() - 2 * self.list.gridSize().height():
@@ -611,6 +720,12 @@ class HomePage(QWidget):
 
     # ------------------------------------------------ miniaturas
     def image(self, url):
+        vid = video_id(url)
+        if self.section != HISTORY and next(reversed(self.shown), None) != vid and vid:
+            if vid not in self.shown:
+                self.save_shown.start()
+            self.shown[vid] = None
+            self.shown.move_to_end(vid)
         if url in self.images:
             self.images.move_to_end(url)
             return self.images[url] or None

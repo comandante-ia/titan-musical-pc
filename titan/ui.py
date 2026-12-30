@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
 from . import engine, library, lists, sesion, updater, usb
 from .history import History, video_id
 from .kids import Kids
+from .suggest import Suggest
 from .config import (APP_NAME, VERSION, GITHUB_REPO, ERROR_FILE, Settings, base_dir, log_error)
 from .style import QSS, GOLD
 
@@ -988,6 +989,7 @@ class MainWindow(QMainWindow):
         self.more_busy = False
         l.addWidget(self.res_list, 1)
         self.set_status_ready()
+        self.suggest = Suggest(w, self.q, self.do_search, run_bg)   # opciones mientras escribes
         return w
 
     def set_status_ready(self):
@@ -999,12 +1001,15 @@ class MainWindow(QMainWindow):
 
     def do_search(self):
         text = self.q.text().strip()
+        self.suggest.close_list()
         if not text:
             return
         if lists.has_link(text):
             self.q.clear()
             self.open_link(text)
             return
+        if not engine.as_link(text):
+            self.suggest.note(text)
         self.status.setText("Buscando...")
         self.more = None
         self.res_list.clear()
@@ -1705,6 +1710,7 @@ class MainWindow(QMainWindow):
         r = QMessageBox.question(self, "Historial", "¿Borrar todo tu historial? Tus canciones no se tocan.")
         if r == QMessageBox.StandardButton.Yes:
             self.history.clear()
+            self.suggest.forget()
             self.home.refresh() if self.home.section == HISTORY else self.home.list.viewport().update()
 
     # -- pasar y recibir listas
