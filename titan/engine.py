@@ -210,12 +210,54 @@ def _runtime_opts():
     return o
 
 
+# con esto YouTube dice tambien cuando salio cada video de una lista
+_DATES = {"extractor_args": {"youtubetab": {"approximate_date": [""]}}}
+
+
+on_info = None      # channels.py lo usa: al abrir un video a veces viene su fecha y su canal
+
+
+def _tell(url, info):
+    try:
+        if on_info and info:
+            on_info(url, info)
+    except Exception as e:  # noqa
+        log_error(f"Fecha: {e}")
+
+
+def _more(e):
+    """La fecha y el canal, si vienen."""
+    return {"date": e.get("timestamp") or 0, "channel_id": e.get("channel_id")}
+
+
+def channel_id(url):
+    """El id del canal a partir de su direccion."""
+    y = ytdlp()
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
+            "logger": _Quiet(), "socket_timeout": 20, "playlist_items": "1:1"}
+    cid = _extrae(y, opts, url.rstrip("/") + "/videos", False).get("channel_id")
+    if not re.fullmatch(r"UC[\w-]{22}", cid or ""):
+        raise RuntimeError("No se supo de que canal es")
+    return cid
+
+
+def channel_videos(cid, name, first, last):
+    """Los videos de un canal, del mas nuevo al mas viejo."""
+    y = ytdlp()
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
+            "logger": _Quiet(), "socket_timeout": 20, "playlist_items": f"{first}:{last}", **_DATES}
+    info = _extrae(y, opts, f"https://www.youtube.com/channel/{cid}/videos", False)
+    return [{"title": e.get("title") or "Sin titulo", "channel": name, "duration": e["duration"],
+             "url": f"https://www.youtube.com/watch?v={e['id']}", "thumb": _thumb_for(e), "date": e.get("timestamp") or 0, "channel_id": cid}
+            for e in info.get("entries") or [] if e and e.get("duration") and len(e.get("id") or "") == 11]
+
+
 def search(query: str, n: int = 15):
     """Busca por texto o resuelve un link. Regresa lista de dicts."""
     y = ytdlp()
     opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
             "skip_download": True, "logger": _Quiet(), "socket_timeout": 20,
-            "ignore_no_formats_error": True, **_runtime_opts()}
+            "ignore_no_formats_error": True, **_DATES, **_runtime_opts()}
     target = as_link(query) or f"ytsearch{n}:{query.strip()}"
     info = _con_reintento(lambda: _extrae(y, opts, target, False), lambda *_: None)
     entries = info.get("entries") if info else None
@@ -237,8 +279,28 @@ def search(query: str, n: int = 15):
             "duration": e.get("duration"),
             "url": url,
             "thumb": _thumb_for(e),
+            **_more(e),
         })
     return out
+
+
+REST = 15 * 60
+_rest_until = 0
+
+
+def wants_rest(msg):
+    """YouTube pidio "confirma que no eres robot". Por un rato no se le pide nada por adelantado,
+    solo lo que tu toques: entre menos se le insiste, mas pronto se le pasa."""
+    global _rest_until
+    low = str(msg).lower()
+    if "not a bot" in low or "needs to be reloaded" in low:
+        _rest_until = time.time() + REST
+        return True
+    return False
+
+
+def resting():
+    return time.time() < _rest_until
 
 
 _ligas = {}   # link de la cancion -> (audio directo, hora en que caduca)
@@ -369,6 +431,7 @@ def _video_url(url, fresh, alto):
         for extra in ({"extractor_args": rapido}, {}):
             try:
                 info = _extrae(y, {**opts, **extra}, url, False)
+                _tell(url, info)
                 if _guarda_calidades(url, info):
                     return _lista_video(url, alto)
             except Exception as e:  # noqa
@@ -395,10 +458,10 @@ def similar(url: str, n: int = 25):
         return []
     y = ytdlp()
     opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
-            "logger": _Quiet(), "socket_timeout": 20, "playlist_items": f"2:{n + 1}"}
+            "logger": _Quiet(), "socket_timeout": 20, "playlist_items": f"2:{n + 1}", **_DATES}
     info = _extrae(y, opts, f"https://www.youtube.com/watch?v={m.group(1)}&list=RD{m.group(1)}", False)
     return [{"title": e.get("title") or "Sin titulo", "channel": e.get("channel") or "", "duration": e["duration"],
-             "url": f"https://www.youtube.com/watch?v={e['id']}", "thumb": _thumb_for(e)}
+             "url": f"https://www.youtube.com/watch?v={e['id']}", "thumb": _thumb_for(e), **_more(e)}
             for e in info.get("entries") or [] if e and e.get("duration") and e["duration"] <= 900]
 
 
@@ -406,10 +469,10 @@ def section(query: str, first: int, last: int):
     """Resultados del first al last de una busqueda, para el Inicio. Sin transmisiones en vivo."""
     y = ytdlp()
     opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
-            "logger": _Quiet(), "socket_timeout": 20, "playlist_items": f"{first}:{last}"}
+            "logger": _Quiet(), "socket_timeout": 20, "playlist_items": f"{first}:{last}", **_DATES}
     info = _extrae(y, opts, f"ytsearch{last}:{query}", False)
     return [{"title": e.get("title") or "Sin titulo", "channel": e.get("channel") or e.get("uploader") or "",
-             "duration": e["duration"], "url": f"https://www.youtube.com/watch?v={e['id']}", "thumb": _thumb_for(e)}
+             "duration": e["duration"], "url": f"https://www.youtube.com/watch?v={e['id']}", "thumb": _thumb_for(e), **_more(e)}
             for e in info.get("entries") or [] if e and e.get("duration") and len(e.get("id") or "") == 11]
 
 
@@ -428,7 +491,7 @@ class MoreResults:
         try:
             if self.it is None:
                 opts = {"quiet": True, "no_warnings": True, "extract_flat": "in_playlist", "skip_download": True,
-                        "logger": _Quiet(), "socket_timeout": 20}
+                        "logger": _Quiet(), "socket_timeout": 20, **_DATES}
                 info = y.YoutubeDL(opts).extract_info(f"ytsearch1000:{self.query}", download=False, process=False)
                 self.it = iter(info.get("entries") or [])
             while len(out) < n:
@@ -441,7 +504,7 @@ class MoreResults:
                     continue
                 self.seen.add(url)
                 out.append({"title": e.get("title") or "Sin titulo", "channel": e.get("channel") or e.get("uploader") or "",
-                            "duration": e.get("duration"), "url": url, "thumb": _thumb_for(e)})
+                            "duration": e.get("duration"), "url": url, "thumb": _thumb_for(e), **_more(e)})
         except Exception:  # noqa
             self.it = None        # se corto: a la otra empieza de nuevo y se salta lo ya visto
             if not out:

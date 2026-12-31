@@ -21,9 +21,10 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
                                QFileDialog, QMessageBox, QInputDialog, QPlainTextEdit, QAbstractItemView,
                                QCheckBox, QButtonGroup, QSizePolicy)
 
-from . import engine, library, lists, sesion, updater, usb
+from . import channels, engine, finder, library, lists, sesion, updater, usb
 from .history import History, video_id
 from .kids import Kids
+from .saved import Saved
 from .suggest import Suggest
 from .config import (APP_NAME, VERSION, GITHUB_REPO, ERROR_FILE, Settings, base_dir, log_error)
 from .style import QSS, GOLD
@@ -360,7 +361,22 @@ class VideoPage(QWidget):
         f.setObjectName("outline")
         f.clicked.connect(self.toggle_full)
         top.addWidget(b)
-        top.addWidget(self.title, 1)
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        names.addWidget(self.title)
+        self.channel = QPushButton("")
+        self.channel.setStyleSheet("background:transparent;border:none;color:#9a9a9a;font-weight:600;font-size:12px;text-align:left;padding:0;")
+        self.channel.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.channel.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.channel.setToolTip("Ver más videos de este canal")
+        self.channel.clicked.connect(lambda: win.online and win.see_channel({"url": win.online.url, "channel": win.online.channel}))
+        names.addWidget(self.channel)
+        top.addLayout(names, 1)
+        self.follow = QPushButton("＋ Seguir")
+        self.follow.setObjectName("outline")
+        self.follow.setToolTip("Sus videos nuevos salen en Inicio → Siguiendo")
+        self.follow.clicked.connect(lambda: win.online and win.toggle_follow({"url": win.online.url, "channel": win.online.channel}))
+        top.addWidget(self.follow)
         top.addWidget(self.lyr)
         top.addWidget(self.speed)
         top.addWidget(self.quality)
@@ -383,6 +399,17 @@ class VideoPage(QWidget):
         self.clicked_pause = False
         self.double = False
         self.opened = 0.0
+
+    def show_channel(self):
+        """El canal, cuando salio el video y si lo sigues."""
+        s = self.win.online
+        ok = bool(s and s.video and s.channel and engine._is_youtube(s.url or "") and not self.win.kids.on)
+        self.channel.setVisible(ok)
+        self.follow.setVisible(ok)
+        if ok:
+            cid, date = channels.known(s.url)
+            self.channel.setText(" · ".join(x for x in (s.channel, channels.ago(date)) if x).replace("&", "&&") + "  ›")
+            self.follow.setText("✓ Siguiendo" if cid and self.win.channels.follows(cid) else "＋ Seguir")
 
     def pick_quality(self):
         s = self.win.online
@@ -729,6 +756,8 @@ class MainWindow(QMainWindow):
         self.settings = Settings()
         self.store = library.Store()
         self.history = History()
+        self.saved = Saved()
+        self.channels = channels.Channels()
         self.mini = None
         self.kids = Kids()
         self.noted = 0          # segundo que se apunto en el historial
@@ -987,7 +1016,15 @@ class MainWindow(QMainWindow):
         self.res_list.verticalScrollBar().valueChanged.connect(self.more_results)
         self.more = None          # la busqueda que se puede seguir bajando
         self.more_busy = False
-        l.addWidget(self.res_list, 1)
+        # lo que se busca por nombre sale en grande; un link pegado sale en la lista de siempre
+        from .results import ResultCards
+        self.res_cards = ResultCards(self)
+        self.res_cards.verticalScrollBar().valueChanged.connect(self.more_results)
+        self.res_pages = QStackedWidget()
+        self.res_pages.addWidget(self.res_list)
+        self.res_pages.addWidget(self.res_cards)
+        self.res_pages.setCurrentIndex(1)
+        l.addWidget(self.res_pages, 1)
         self.set_status_ready()
         self.suggest = Suggest(w, self.q, self.do_search, run_bg)   # opciones mientras escribes
         return w
@@ -1012,8 +1049,14 @@ class MainWindow(QMainWindow):
             self.suggest.note(text)
         self.status.setText("Buscando...")
         self.more = None
+        self.more_busy = False
         self.res_list.clear()
-        run_bg(lambda: engine.search(text), lambda r: self.on_results(r, text), self.on_search_fail)
+        self.res_cards.show_videos([])
+        self.asked = text
+        if engine.as_link(text):
+            run_bg(lambda: engine.search(text), lambda r: self.asked == text and self.on_results(r, text), self.on_search_fail)
+        else:
+            run_bg(lambda: finder.search(text), lambda x: self.asked == text and self.on_found(*x), self.on_search_fail)
 
     def on_search_fail(self, msg):
         link = engine.as_link(self.q.text())
@@ -1040,8 +1083,8 @@ class MainWindow(QMainWindow):
 
     def more_results(self, *_):
         """Al ir bajando salen mas, como en YouTube."""
-        sb, m = self.res_list.verticalScrollBar(), self.more
-        if m is None or m.ended or self.more_busy or len(self.results) >= 400 or sb.value() < sb.maximum() - 2 * self.res_list.height():
+        sb, m = self.res_cards.verticalScrollBar(), self.more
+        if m is None or m.ended or self.more_busy or len(self.results) >= 400 or sb.value() < sb.maximum() - 2 * self.res_cards.height():
             return
         self.more_busy = True
         self.status.setText(f"{len(self.results)} resultados · trayendo más...")
@@ -1051,7 +1094,7 @@ class MainWindow(QMainWindow):
             if self.more is not m:
                 return      # ya busco otra cosa
             self.results = self.results + new
-            self.add_results(new)
+            self.res_cards.add(channels.remember(new))
             self.status.setText(f"{len(self.results)} resultados · {self.quality_text()}")
 
         def failed(msg):
@@ -1060,7 +1103,19 @@ class MainWindow(QMainWindow):
                 self.status.setText(f"{len(self.results)} resultados · no pude traer más, revisa tu internet")
         run_bg(m.next, came, failed)
 
+    def on_found(self, results, more):
+        """Lo que se busco por nombre, en tarjetas grandes."""
+        self.res_pages.setCurrentIndex(1)
+        self.on_btns = []
+        self.results = results
+        self.res_cards.show_videos(channels.remember(results))
+        self.more = more
+        self.status.setText(f"{len(results)} resultados · {self.quality_text()}" if results
+                            else "No encontré nada. Prueba con otras palabras.")
+
     def on_results(self, results, text=""):
+        """Lo que salio de un link pegado."""
+        self.res_pages.setCurrentIndex(0)
         self.results = results
         self.res_list.clear()
         self.on_btns = []
@@ -1069,10 +1124,9 @@ class MainWindow(QMainWindow):
             return
         self.status.setText(f"{len(results)} resultados · {self.quality_text()}")
         self.add_results(results)
-        if text and not engine.as_link(text):
-            self.more = engine.MoreResults(text, [r["url"] for r in results])
 
     def add_results(self, results):
+        channels.remember(results)
         for r in results:
             it = QListWidgetItem()
             it.setSizeHint(QSize(100, 74))
@@ -1090,7 +1144,9 @@ class MainWindow(QMainWindow):
             tt.setStyleSheet("font-weight:800;font-size:14px;")
             tt.setWordWrap(False)
             dur = fmt_time(r["duration"]) if r.get("duration") else ""
-            sb = QLabel(" · ".join(x for x in (r.get("channel"), dur) if x))
+            sb = QLabel(" · ".join(x for x in (r.get("channel"), channels.ago(r.get("date")), dur) if x))
+            w.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            w.customContextMenuRequested.connect(lambda p, ww=w, rr=r: self.result_menu(ww, rr, p))
             sb.setStyleSheet("color:#9a9a9a;font-weight:600;")
             col.addWidget(tt)
             col.addWidget(sb)
@@ -1673,7 +1729,76 @@ class MainWindow(QMainWindow):
             return engine.sound_of(self.online.url, self.online.video)
         return str(self.current_path) if self.current_path else None
 
+    # -- canales que sigues
+    def with_channel(self, r, then):
+        """then(canal). Casi siempre ya se sabe de quien es; si no, se pregunta por detras."""
+        cid = channels.known(r["url"])[0]
+        if cid:
+            then({"id": cid, "n": r["channel"]})
+            return
+        self.setCursor(Qt.CursorShape.BusyCursor)
+
+        def ok(ch):
+            self.unsetCursor()
+            then(ch)
+
+        def failed(m):
+            self.unsetCursor()
+            log_error(f"Canal: {m}")
+            QMessageBox.information(self, "Titan Musical", "No pude saber de qué canal es. Intenta otra vez.")
+        run_bg(lambda: channels.who(r["url"], r["channel"]), ok, failed)
+
+    def toggle_follow(self, r):
+        def then(ch):
+            self.set_follow(ch, not self.channels.follows(ch["id"]))
+        self.with_channel(r, then)
+
+    def set_follow(self, ch, on):
+        self.channels.set(ch, on)
+        self.video_page.show_channel()
+        self.home.follow_changed()
+        self.status.setText(f"Sigues a {ch['n']}. Lo nuevo sale en Inicio → Siguiendo" if on else f"Ya no sigues a {ch['n']}")
+
+    def see_channel(self, r):
+        self.with_channel(r, self.open_channel)
+
+    def open_channel(self, ch):
+        if self.kids.on:
+            return
+        if self.video_page.screen.isFullScreen():
+            self.video_page.toggle_full()
+        self.go(HOME)
+        self.home.open_channel(ch)
+
+    def channel_actions(self, m, r):
+        """Lo del canal en el menu del clic derecho."""
+        if self.kids.on or not r.get("channel") or not engine._is_youtube(r["url"]):
+            return
+        cid = r.get("channel_id") or channels.known(r["url"])[0]
+        name = r["channel"].replace("&", "&&")
+        m.addAction(f"👤  Ver más de {name}").triggered.connect(lambda: self.see_channel(r))
+        m.addAction(f"✓  Dejar de seguir a {name}" if cid and self.channels.follows(cid) else f"＋  Seguir a {name}").triggered.connect(lambda: self.toggle_follow(r))
+
+    def save_action(self, m, r):
+        """Guardar un video para despues, sin bajarlo."""
+        if self.kids.on or not video_id(r["url"]):
+            return
+        have = self.saved.has(r["url"])
+
+        def change():
+            self.saved.set(r, not have)
+            self.home.saved_changed()
+            self.status.setText("Ya no está en Guardados" if have else "Guardado. Está en Inicio → 🔖 Guardados")
+        m.addAction("🔖  Quitar de Guardados" if have else "🔖  Guardar").triggered.connect(change)
+
+    def result_menu(self, w, r, pos):
+        m = QMenu(self)
+        self.channel_actions(m, r)
+        if m.actions():
+            m.exec(w.mapToGlobal(pos))
+
     def song_changed(self):
+        self.video_page.show_channel()
         self.b_lyr.setVisible(not self.kids.on and self.song_info() is not None)
         if self.pages.currentWidget() is self.lyrics_page:
             self.lyrics_page.load()
@@ -1889,6 +2014,7 @@ class MainWindow(QMainWindow):
         if self.online is not s or not self.on_loading:
             return   # ya pico otra o la paro mientras cargaba
         self.on_set = True
+        self.video_page.show_channel()
         self.player.setSource(QUrl(liga))
         self.player.play()
 
@@ -1896,6 +2022,22 @@ class MainWindow(QMainWindow):
         if self.online is not s:
             return
         self.on_loading = False
+        if engine.wants_rest(msg):       # brincar no sirve, todas fallan igual: se espera y se intenta ahi mismo
+            self.heal(msg)
+            pos = max(self.on_from, s.start)
+            s.rests = getattr(s, "rests", 0) + 1
+            if s.rests <= 2:
+                self.on_loading = True
+                self.status.setText("YouTube pidió un respiro. Sigo intentando...")
+                self.p_time.setText("YouTube pidió un respiro. Sigo intentando...")
+                QTimer.singleShot(8000 if s.rests == 1 else 20000,
+                                  lambda: self.online is s and self.on_loading and self.start_online(s, False, pos))
+                return
+            self.on_fails = 0
+            self.stop_online()
+            self.status.setText("YouTube no deja abrir videos ahorita. Intenta en unos minutos; tu música descargada sí suena.")
+            self.p_time.setText("Espera unos minutos")
+            return
         self.on_fails += 1
         self.heal(msg)
         low = msg.lower()
@@ -1957,6 +2099,7 @@ class MainWindow(QMainWindow):
             self.mini.title.setText(self.online.title)
             self.mini.play.setText("❚❚" if self.is_playing or self.on_loading else "▶")
         self.home.list.viewport().update()
+        self.res_cards.viewport().update()
         url = self.online.url if self.online else None
         for b, u in self.on_btns:
             b.setText("▶ Oír" if u != url or self.online.video else "Cargando..." if self.on_loading
@@ -2042,9 +2185,9 @@ class MainWindow(QMainWindow):
             self.keep_going()
             # deja lista la que sigue para que casi no haya silencio
             sig = self.queue[(self.qidx + 1) % len(self.queue)] if self.queue else None
-            if sig is not None and sig.path is None and sig.url and sig is not self.online and not self.shuffle:
+            if sig is not None and sig.path is None and sig.url and sig is not self.online and not self.shuffle and not engine.resting():
                 alto = self.settings["watch_quality"]
-                run_bg(lambda: engine.video_url(sig.url, False, alto) if sig.video else engine.stream_url(sig.url))
+                run_bg(lambda: engine.video_url(sig.url, False, alto) if sig.video else engine.stream_url(sig.url), fail=engine.wants_rest)
         if (st == QMediaPlayer.MediaStatus.EndOfMedia and self.online
                 and self.last_pos < self.player.duration() - 8000):
             self.on_online_error()   # no se acabo: se corto el internet a media cancion
@@ -2061,6 +2204,12 @@ class MainWindow(QMainWindow):
         m = QMenu(self)
         m.addAction("🧸  Modo niños").triggered.connect(self.enter_kids)
         m.addAction("🎁  Abrir una lista que me pasaron").triggered.connect(self.paste_list)
+        if self.channels.items:
+            fm = m.addMenu(f"🔔  Canales que sigues ({len(self.channels.items)})")
+            for ch in self.channels.items:
+                one = fm.addMenu(ch["n"].replace("&", "&&"))
+                one.addAction("👤  Ver sus videos").triggered.connect(lambda _=False, c=ch: self.open_channel(c))
+                one.addAction("➖  Dejar de seguir").triggered.connect(lambda _=False, c=ch: self.set_follow(c, False))
         m.addSeparator()
         qm = m.addMenu(f"🎚  Calidad de audio: {self.settings['quality']} kbps")
         grp = QActionGroup(qm)
@@ -2213,6 +2362,7 @@ class MainWindow(QMainWindow):
         self.note_history()
         self.no_voice.turn(False)
         self.home.close_pools()
+        self.res_cards.pics.clear()
         self.player.stop()
         self.worker.stop()
         self.worker.wait(2000)

@@ -3,7 +3,7 @@ import os
 import sys
 from pathlib import Path
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 # Repo de GitHub donde se publican las versiones (el instalador se sube aqui)
 GITHUB_REPO = "comandante-ia/titan-musical-pc"
 APP_NAME = "TITAN MUSICAL"

@@ -16,7 +16,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPainte
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QLabel, QLayout, QListWidget, QListWidgetItem, QMenu,
                                QProgressBar, QPushButton, QStyledItemDelegate, QStyle, QVBoxLayout, QWidget)
 
-from . import engine, kids
+from . import channels, engine, kids
 from .config import APPDATA, log_error
 from .style import GOLD
 from .ui import HISTORY, down_icon, fmt_time, run_bg
@@ -37,6 +37,8 @@ SECTIONS = [
     ("🧸 Niños", "canciones infantiles cortas"),
 ]
 KIDS = 100       # de aqui en adelante son las categorias del modo ninos
+SAVED = 53       # los que guardaste para despues
+FOLLOWING, CHANNEL = 51, 52       # los canales que sigues, y los videos de uno solo
 BATCH = 20
 MAX_VIDEOS = 500
 MAX_IMAGES = 180        # las miniaturas que se guardan en memoria; las demas se vuelven a pedir
@@ -88,7 +90,7 @@ def _cache_file(i):
 
 
 def saved(i):
-    return [r for r in _read(_cache_file(i), []) if isinstance(r, dict) and r.get("url") and r.get("title")]
+    return channels.remember([r for r in _read(_cache_file(i), []) if isinstance(r, dict) and r.get("url") and r.get("title")])
 
 
 def age(i):
@@ -167,7 +169,7 @@ def _whats_new(channels):
     return [x for x in engine.section(f"{c} estreno {time.localtime().tm_year}", 1, 20) if x["duration"] <= LONG]
 
 
-def _for_you(have, titles, shown, channels):
+def _for_you(have, titles, shown, channels, follow=()):
     if have:   # seguir bajando: mas de lo que va saliendo
         seeds = [video_id(x["url"]) for x in have[::-3][:2]]
     else:
@@ -185,20 +187,29 @@ def _for_you(have, titles, shown, channels):
     jobs = [lambda v=v: engine.similar(f"https://www.youtube.com/watch?v={v}", 24) for v in seeds]
     if not have:
         jobs.append(lambda: _whats_new(channels))
-    r = _no_repeat(_unique(_mix(_all(lambda f: f(), jobs))), shown)
+    first = [] if have else channels_new(follow, shown)      # primero lo nuevo de los que sigues
+    r = _no_repeat(_unique(first + _mix(_all(lambda f: f(), jobs))), shown)
     return r if r or have else _genre(SECTIONS[1][1], have, shown)
+
+
+def channels_new(follow, shown):
+    return channels.for_home(follow, shown) if follow else []
 
 
 def _unique(r):
     return list({x["url"]: x for x in r}.values())
 
 
-def fetch(i, have, titles, shown=frozenset(), channels=()):
+def fetch(i, have, titles, shown=frozenset(), artists=(), follow=(), channel=None):
     """Regresa solo lo nuevo. have = lo que ya se ve (vacio si es desde cero)."""
-    if i >= KIDS:
+    if i == FOLLOWING:
+        r = [] if have else channels.news(follow)
+    elif i == CHANNEL:
+        return channels.videos(channel, have)
+    elif i >= KIDS:
         r = [x for x in _genre(kids.SECTIONS[i - KIDS][1], have, shown) if kids.fit(x)]
     else:
-        r = _for_you(have, titles, shown, channels) if i == 0 else _genre(SECTIONS[i][1], have, shown)
+        r = _for_you(have, titles, shown, artists, follow) if i == 0 else _genre(SECTIONS[i][1], have, shown)
     seen = {x["url"] for x in have}
     new = []
     for x in r:
@@ -207,7 +218,7 @@ def fetch(i, have, titles, shown=frozenset(), channels=()):
             new.append(x)
     if new and not have:
         _write(_cache_file(i), new)
-    return new
+    return channels.remember(new)
 
 
 def _load_image(url, width):
@@ -443,14 +454,26 @@ class CardDelegate(QStyledItemDelegate):
             p.drawRoundedRect(b, 5, 5)
             p.setPen(QColor("#ffffff"))
             p.drawText(b, Qt.AlignmentFlag.AlignCenter, t)
+        if channels.is_new(r) and self.page.section != HISTORY and not win.kids.on:
+            b = QRect(img.x() + 7, img.y() + 7, fm.horizontalAdvance("Nuevo") + 16, 20)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(GOLD))
+            p.drawRoundedRect(b, 10, 10)
+            p.setPen(QColor("#0b0b0b"))
+            p.drawText(b, Qt.AlignmentFlag.AlignCenter, "Nuevo")
         # titulo en dos renglones
         p.setPen(QColor(GOLD) if now else QColor("#ffffff"))
         p.setFont(self.f_title)
         self._two_lines(p, z["title"], r["title"])
         p.setFont(self.f_small)
         p.setPen(QColor("#9a9a9a"))
-        p.drawText(z["channel"], Qt.AlignmentFlag.AlignVCenter,
-                   fm.elidedText(r.get("channel") or "", Qt.TextElideMode.ElideRight, z["channel"].width()))
+        c, when = z["channel"], channels.ago(r.get("date"))
+        name = fm.elidedText(r.get("channel") or "", Qt.TextElideMode.ElideRight, c.width())
+        if when:      # el canal arriba y cuando salio abajo
+            p.drawText(QRect(c.x(), c.y() - 4, c.width(), 17), Qt.AlignmentFlag.AlignVCenter, name)
+            p.drawText(QRect(c.x(), c.y() + 13, c.width(), 17), Qt.AlignmentFlag.AlignVCenter, when)
+        else:
+            p.drawText(c, Qt.AlignmentFlag.AlignVCenter, name)
         # oir y bajar
         hearing = now and not win.online.video
         for k in ("oir",) if self.page.list.no_down else ("oir", "bajar"):
@@ -485,6 +508,7 @@ class HomePage(QWidget):
         super().__init__()
         self.win = win
         self.section = 0
+        self.channel = None      # el canal que estas viendo
         self.ticket = 0          # para ignorar lo que llegue de una categoria que ya cambiaste
         self.fetching = False
         self.ended = False
@@ -515,7 +539,7 @@ class HomePage(QWidget):
         flow = FlowLayout(box)
         self.group = QButtonGroup(self)
         names = [(i, n) for i, (n, _) in enumerate(SECTIONS)]
-        names.insert(1, (HISTORY, "🕘 Historial"))
+        names[1:1] = [(HISTORY, "🕘 Historial"), (FOLLOWING, "🔔 Siguiendo"), (SAVED, "🔖 Guardados"), (CHANNEL, "👤")]
         for i, name in names + [(KIDS + i, n) for i, (n, _) in enumerate(kids.SECTIONS)]:
             b = QPushButton(name)
             b.setObjectName("chip")
@@ -558,7 +582,7 @@ class HomePage(QWidget):
         # si dejas el mouse sobre un video se va preparando, para que abra mas rapido
         self.hover = QTimer(self)
         self.hover.setSingleShot(True)
-        self.hover.setInterval(500)
+        self.hover.setInterval(900)
         self.hover.timeout.connect(self.prepare)
         self.set_kids()
 
@@ -567,7 +591,7 @@ class HomePage(QWidget):
         """Pone las categorias que tocan, segun este o no el modo ninos."""
         on = self.win.kids.on
         for b in self.group.buttons():
-            b.setVisible((self.group.id(b) >= KIDS) == on)
+            b.setVisible((self.group.id(b) >= KIDS) == on and (self.group.id(b) != CHANNEL or self.channel is not None))
         self.list.no_down = on
         first = KIDS if on else 0
         self.group.button(first).setChecked(True)
@@ -583,11 +607,12 @@ class HomePage(QWidget):
         """Ya se leyo tu musica: ahora si se puede armar "Para ti"."""
         if not self.started:
             self.started = True
-            if self.section != HISTORY and (not self.videos or age(self.section) > FRESH_FOR):
+            if self.section not in (HISTORY, SAVED, CHANNEL) and (not self.videos or age(self.section) > FRESH_FOR):
                 self.fetch(False)
 
     def look_for_new(self):
-        if (self.started and self.isVisible() and self.window().isActiveWindow() and self.section != HISTORY and self.waiting is None
+        if (self.started and self.isVisible() and self.window().isActiveWindow() and self.section not in (HISTORY, SAVED, CHANNEL) and self.waiting is None
+                and (self.section != FOLLOWING or self.win.channels.items)
                 and age(self.section) > FRESH_FOR and time.monotonic() - self.tried > 60):
             self.fetch(False)
 
@@ -611,6 +636,24 @@ class HomePage(QWidget):
             self.shown.popitem(last=False)
         _write(SHOWN, list(self.shown))
 
+    def open_channel(self, ch):
+        """Todo lo de un canal, con su propio boton junto a "Siguiendo"."""
+        self.channel = ch
+        b = self.group.button(CHANNEL)
+        b.setText("👤 " + (ch["n"] if len(ch["n"]) <= 28 else ch["n"][:27] + "…").replace("&", "&&"))
+        b.show()
+        b.setChecked(True)
+        self.section = -1
+        self.open(CHANNEL)
+
+    def follow_changed(self):
+        """Empezaste a seguir a alguien o lo dejaste: Siguiendo se vuelve a armar."""
+        _cache_file(FOLLOWING).unlink(missing_ok=True)
+        if self.section == FOLLOWING:
+            self.asked = True
+            self.fetching = False
+            self.fetch(False)
+
     def open(self, i):
         self.asked = False
         if i == HISTORY:
@@ -621,6 +664,14 @@ class HomePage(QWidget):
             self.show_videos(self.win.history.rows())
             self.paint_state("Aquí va a salir lo que oigas y veas,\npara seguirle donde te quedaste.")
             return
+        if i == SAVED:
+            self.section = i
+            self.ticket += 1
+            self.fetching = False
+            self.net.clear()
+            self.show_videos(channels.remember(self.win.saved.rows()))
+            self.paint_state("Aquí van los videos que guardes para después.\nEn Buscar, toca los tres puntitos ⋮ y luego «Guardar».")
+            return
         if i == self.section and self.videos:
             self.refresh()
             return
@@ -630,12 +681,12 @@ class HomePage(QWidget):
         self.net.clear()
         self.show_videos(saved(i))   # lo de la vez pasada sale al instante
         self.paint_state(None)
-        if not self.videos or age(i) > FRESH_FOR:
+        if not self.videos or (i != CHANNEL and age(i) > FRESH_FOR):
             self.fetch(False)
 
     def refresh(self):
-        if self.section == HISTORY:
-            self.open(HISTORY)
+        if self.section in (HISTORY, SAVED):
+            self.open(self.section)
             return
         self.list.scrollToTop()
         if self.waiting is not None:
@@ -645,7 +696,7 @@ class HomePage(QWidget):
         self.fetch(False)
 
     def fetch(self, more):
-        if self.section == HISTORY or self.fetching or (more and (self.ended or not self.videos or len(self.videos) >= MAX_VIDEOS or time.monotonic() < self.retry_at)):
+        if self.section in (HISTORY, SAVED) or self.fetching or (more and (self.ended or not self.videos or len(self.videos) >= MAX_VIDEOS or time.monotonic() < self.retry_at)):
             return
         self.fetching = True
         if not more:
@@ -654,13 +705,14 @@ class HomePage(QWidget):
         t, i, have = self.ticket, self.section, list(self.videos) if more else []
         songs = sorted(self.win.songs, key=lambda s: (not self.win.store.is_fav(s.name), -s.mtime))
         titles = [f"{s.title} {s.artist}" for s in songs[:3]]
-        shown, channels = set(self.shown), [r["channel"] for r in self.win.history.rows()]
+        shown, artists = set(self.shown), [r["channel"] for r in self.win.history.rows()]
+        follow, channel = list(self.win.channels.items), self.channel
         self.paint_state(None)
 
         def failed(m):
             log_error(f"Inicio: {m}")
             self.arrived(t, more, None)
-        run_bg(lambda: fetch(i, have, titles, shown, channels), lambda r: self.arrived(t, more, r), failed, self.net)
+        run_bg(lambda: fetch(i, have, titles, shown, artists, follow, channel), lambda r: self.arrived(t, more, r), failed, self.net)
 
     def arrived(self, t, more, new):
         if t != self.ticket:
@@ -680,6 +732,11 @@ class HomePage(QWidget):
             self.ended = True
         if not more:
             self.asked = False
+        if self.section == FOLLOWING and new == [] and not more:
+            self.show_videos([])
+        if self.section == FOLLOWING and not self.win.channels.items:
+            self.paint_state("Todavía no sigues a nadie.\nAbre un video y toca «＋ Seguir».")
+            return
         self.paint_state("No pude traer los videos.\nRevisa tu internet y toca aquí." if new is None
                          else "No encontré videos.\nToca aquí para intentar otra vez.")
 
@@ -721,7 +778,7 @@ class HomePage(QWidget):
     # ------------------------------------------------ miniaturas
     def image(self, url):
         vid = video_id(url)
-        if self.section != HISTORY and next(reversed(self.shown), None) != vid and vid:
+        if self.section not in (HISTORY, SAVED) and next(reversed(self.shown), None) != vid and vid:
             if vid not in self.shown:
                 self.save_shown.start()
             self.shown[vid] = None
@@ -764,9 +821,17 @@ class HomePage(QWidget):
         m.addAction("🎵  Descargar música").triggered.connect(lambda: self.win.start_download(r, None, "audio"))
         m.addAction("🎬  Descargar video").triggered.connect(lambda: self.win.start_download(r, None, "video"))
         m.addAction("🎁  Pasar por WhatsApp").triggered.connect(lambda: self.win.share(r["title"], [(video_id(r["url"]) or "", r["title"])]))
+        self.win.save_action(m, r)
+        self.win.channel_actions(m, r)
         if self.win.history.progress(r["url"]):
             m.addAction("🕘  Quitar del historial").triggered.connect(lambda: self.forget(r))
         m.exec(where)
+
+    def saved_changed(self):
+        if self.section == SAVED:
+            y = self.list.verticalScrollBar().value()
+            self.open(SAVED)
+            self.list.verticalScrollBar().setValue(y)
 
     def forget(self, r):
         self.win.history.remove(r["url"])
@@ -788,14 +853,14 @@ class HomePage(QWidget):
         now = time.time()
         self.prepared = {u: t for u, t in self.prepared.items() if now - t < 3600}
         # uno a la vez y con tope, para no llenar de preguntas a YouTube
-        if it is None or not self.isVisible() or self.win.on_loading or self.ahead.activeThreadCount() or len(self.prepared) >= 40:
+        if it is None or not self.isVisible() or self.win.on_loading or self.ahead.activeThreadCount() or len(self.prepared) >= 15 or engine.resting():
             return
         url = it.data(Qt.ItemDataRole.UserRole)["url"]
         if url in self.prepared:
             return
         self.prepared[url] = now
         height = self.win.settings["watch_quality"]
-        run_bg(lambda: engine.video_url(url, False, height), pool=self.ahead)
+        run_bg(lambda: engine.video_url(url, False, height), fail=engine.wants_rest, pool=self.ahead)
 
     note = staticmethod(note)
 
